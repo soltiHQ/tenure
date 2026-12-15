@@ -24,7 +24,11 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-thiserror = "2.0.21"
+thiserror  = "2.0.21"
+tokio-util = "0.7.20"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }
 
 [lints.rust]
 missing_debug_implementations = "warn"
@@ -37,3 +41,7 @@ missing_panics_doc = "warn"
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"
+
+[features]
+default   = []
+test-util = []
