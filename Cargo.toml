@@ -24,6 +24,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+fastrand   = "2.5.0"
 thiserror  = "2.0.21"
 tokio-util = "0.7.20"
 

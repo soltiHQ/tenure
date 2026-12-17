@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use crate::AttemptError;
 
+mod backoff;
+pub use backoff::{Backoff, BackoffError, Jitter, RetryDelay};
+
 mod restart;
 pub use restart::Restart;
 
@@ -51,6 +54,21 @@ pub enum Decision {
 
     /// Start another attempt after the specified delay.
     After(Duration),
+}
+
+impl Decision {
+    /// Returns the delay before the next attempt, or `None` to finish.
+    pub fn delay<T, E>(
+        self,
+        attempt: &Attempt<'_, T, E>,
+        backoff: &mut (impl RetryDelay + ?Sized),
+    ) -> Option<Duration> {
+        match self {
+            Self::Finish => None,
+            Self::Retry => Some(backoff.delay(attempt.previous_failures)),
+            Self::After(delay) => Some(delay),
+        }
+    }
 }
 
 /// Decides whether to finish or schedule another attempt.
