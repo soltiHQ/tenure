@@ -17,6 +17,8 @@ pub use task::Task;
 mod error;
 pub use error::{AttemptError, StopReason, TaskError};
 
+mod attempt;
+
 pub mod policy;
 
 #[cfg(any(test, feature = "test-util"))]
