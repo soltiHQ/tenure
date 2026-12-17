@@ -68,14 +68,14 @@ pub struct BackoffError {
 /// use tenure::policy::{Backoff, RetryDelay};
 ///
 /// let ms = Duration::from_millis;
-/// let mut fixed = Duration::constant(ms(250));
+/// let mut fixed = Backoff::constant(ms(250));
 /// assert_eq!(fixed.delay(3), ms(250));
 ///
 /// let mut growing = Backoff::exponential(ms(100), ms(500))?;
 /// assert_eq!(growing.delay(0), ms(100));
 /// assert_eq!(growing.delay(3), ms(500));
 ///
-/// # Ok::<(): tenure::policy::BackoffError>(())
+/// # Ok::<(), tenure::policy::BackoffError>(())
 /// ```
 #[derive(Clone, Copy, Debug)]
 #[must_use]
@@ -106,6 +106,10 @@ impl Backoff {
     }
 
     /// Doubles delay on each retry up to `max`, without jitter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackoffError`] if `first` exceed `max`.
     pub fn exponential(first: Duration, max: Duration) -> Result<Self, BackoffError> {
         if first > max {
             return Err(BackoffError { first, max });
