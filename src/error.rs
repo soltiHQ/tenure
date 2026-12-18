@@ -82,10 +82,6 @@ pub enum TaskError<E> {
     /// A newer replacement displaced this one before it started.
     #[error("superseded by a new replacement")]
     Superseded,
-
-    /// The supervisor released the key. Task code may still running.
-    #[error("task abandoned after the stop deadline")]
-    Abandoned,
 }
 
 /// Identifies what triggered a stop.

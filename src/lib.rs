@@ -22,6 +22,12 @@ pub use error::{AttemptError, StopReason, TaskError};
 )]
 mod owner;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Supervisor is not wired up yet")
+)]
+mod stop;
+
 pub mod policy;
 
 mod task;

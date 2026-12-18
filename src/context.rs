@@ -44,4 +44,116 @@ impl TaskContext {
     pub async fn cancelled(&self) {
         self.token.cancelled().await;
     }
+
+    /// Waits for `future` to complete or for cancellation to be requested.
+    ///
+    /// Returns `Some(output)` on completion, including `Some(Err(_))` on error.
+    /// Cancellation is checked first on every poll. If observed, this method
+    /// drops `future` and returns `None` without polling it again.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Use this method only when it is safe to drop the supplied future.
+    ///
+    /// # Examples
+    ///
+    /// Stop waiting for new jobs on cancellation. Finish processing a job
+    /// already received before checking for cancellation again.
+    ///
+    /// ```
+    /// use std::io;
+    /// use tenure::TaskContext;
+    /// use tokio::sync::mpsc;
+    ///
+    /// async fn worker(ctx: TaskContext, mut rx: mpsc::Receiver<String>) -> io::Result<()> {
+    ///     while let Some(Some(job)) = ctx.run_until_cancelled(rx.recv()).await {
+    ///         process(job).await?;
+    ///     }
+    ///     flush().await
+    /// }
+    /// # async fn process(_: String) -> io::Result<()> { Ok(()) }
+    /// # async fn flush() -> io::Result<()> { Ok(()) }
+    /// ```
+    pub async fn run_until_cancelled<F: Future>(&self, future: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            result = future => Some(result),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::future::{pending, ready};
+    use std::mem::DropGuard;
+    use std::time::Duration;
+
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use crate::test_util::TestContext;
+
+    #[tokio::test]
+    async fn completion_preserves_the_entire_result() {
+        let ctx = TestContext::new("worker").next_attempt();
+
+        for result in [Ok(42), Err("offline")] {
+            assert_eq!(ctx.run_until_cancelled(ready(result)).await, Some(result));
+        }
+    }
+
+    #[tokio::test]
+    async fn prior_cancellation_skips_the_first_poll() {
+        let mut test = TestContext::new("worker");
+        let ctx = test.next_attempt();
+        let mut polled = false;
+        test.cancel();
+
+        let result = ctx.run_until_cancelled(async { polled = true }).await;
+
+        assert_eq!(result, None);
+        assert!(!polled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_drops_the_pending_operation() {
+        let mut test = TestContext::new("worker");
+        let ctx = test.next_attempt();
+        let dropped = Cell::new(false);
+        let operation = async {
+            let _guard = DropGuard::new((), |()| dropped.set(true));
+            pending::<()>().await;
+        };
+
+        let wait = ctx.run_until_cancelled(operation);
+        let (result, ()) = tokio::join!(
+            biased;
+            timeout(Duration::from_secs(1), wait),
+            async { test.cancel() },
+        );
+
+        assert_eq!(result.unwrap(), None);
+        assert!(dropped.get());
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_when_a_message_is_also_ready() {
+        let mut test = TestContext::new("worker");
+        let ctx = test.next_attempt();
+        let (tx, mut rx) = mpsc::channel(1);
+
+        let (result, ()) = tokio::join!(
+            biased;
+            ctx.run_until_cancelled(rx.recv()),
+            async {
+                tx.try_send(42).unwrap();
+                test.cancel();
+            },
+        );
+
+        assert_eq!(result, None);
+        assert_eq!(rx.try_recv(), Ok(42));
+    }
 }
