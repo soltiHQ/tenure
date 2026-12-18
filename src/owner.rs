@@ -10,6 +10,8 @@ use crate::attempt;
 use crate::policy::{Attempt, Decision, Policy, RetryDelay};
 use crate::{AttemptError, Task, TaskContext};
 
+pub(crate) mod lifecycle;
+
 /// Connects one submission to ther supervisor.
 pub(crate) trait Host {
     /// Returns a context only after the attempt has been admitted.
@@ -56,7 +58,7 @@ pub(crate) async fn run<J: Task>(
 
         let started = Instant::now();
         let result = attempt::execute(task, ctx.clone(), limit).await;
-        let result = DropGuard::new(result, drop_result);
+        let result = DropGuard::new(result, drop_safely);
 
         let next = {
             let info = Attempt::new(number, failures, started.elapsed(), &result);
@@ -101,7 +103,7 @@ pub(crate) async fn run<J: Task>(
     }
 }
 
-fn drop_result<T>(value: T) {
+fn drop_safely<T>(value: T) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
         attempt::discard(payload);
     }
