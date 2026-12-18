@@ -11,10 +11,6 @@ use crate::{AttemptError, Task, TaskContext};
 type Payload = Box<dyn Any + Send>;
 
 /// Runs one attempt inline.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The owner loop is not wired up yet")
-)]
 pub(crate) async fn execute<J: Task>(
     task: &mut J,
     ctx: TaskContext,
@@ -55,7 +51,13 @@ fn drop_future<F>(mut slot: Pin<&mut Option<F>>) {
 }
 
 fn panicked<E>(payload: Payload) -> AttemptError<E> {
-    let reason = match payload.downcast::<String>() {
+    AttemptError::Panicked {
+        reason: panic_reason(payload),
+    }
+}
+
+pub(crate) fn panic_reason(payload: Payload) -> String {
+    match payload.downcast::<String>() {
         Ok(message) => *message,
         Err(payload) => {
             let message = payload
@@ -65,11 +67,10 @@ fn panicked<E>(payload: Payload) -> AttemptError<E> {
             discard(payload);
             message.to_owned()
         }
-    };
-    AttemptError::Panicked { reason }
+    }
 }
 
-fn discard(payload: Payload) {
+pub(crate) fn discard(payload: Payload) {
     if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         mem::forget(nested);
     }

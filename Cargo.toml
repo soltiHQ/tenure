@@ -26,11 +26,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 fastrand   = "2.5.0"
 thiserror  = "2.0.21"
-tokio      = { version = "1.54.1", features = ["time"] }
+tokio      = { version = "1.54.1", features = ["macros", "rt", "time"] }
 tokio-util = "0.7.20"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints.rust]
 missing_debug_implementations = "warn"

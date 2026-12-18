@@ -5,21 +5,27 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-mod key;
-pub use key::Key;
+mod attempt;
 
 mod context;
 pub use context::TaskContext;
 
-mod task;
-pub use task::Task;
+mod key;
+pub use key::Key;
 
 mod error;
 pub use error::{AttemptError, StopReason, TaskError};
 
-mod attempt;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Supervisor is not wired up yet")
+)]
+mod owner;
 
 pub mod policy;
+
+mod task;
+pub use task::Task;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
