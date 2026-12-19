@@ -36,9 +36,15 @@ pub use submission::{Completion, Handle, SubmissionId};
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "The registry is not wired up yet")
+    expect(dead_code, reason = "Supervisor is not wired up yet")
 )]
 mod state;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Supervisor is not wired up yet")
+)]
+mod registry;
 
 pub mod policy;
 
