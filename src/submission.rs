@@ -1,11 +1,12 @@
 use std::pin::Pin;
+use std::sync::Weak;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio_util::sync::DropGuard;
 
-use crate::control::Cancel;
+use crate::stop::Shared;
 use crate::{AttemptError, CancelResult, Control, Key, StopReason, TaskError};
 
 /// Identifies one accepted submission within a supervisor.
@@ -77,7 +78,10 @@ pub(crate) struct Publisher<T, E> {
 }
 
 impl<T, E> Publisher<T, E> {
-    #[cfg_attr(not(test), expect(dead_code, reason = "Owner is not wired up yet"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Supervisor is not wired up yet")
+    )]
     pub(crate) fn send(self, done: Completion<T, E>) -> Result<(), Completion<T, E>> {
         drop(self.finished);
         self.sender.send(done)
@@ -110,9 +114,13 @@ impl<T, E> Handle<T, E> {
         not(test),
         expect(dead_code, reason = "Supervisor is not wired up yet")
     )]
-    pub(crate) fn channel(id: SubmissionId, key: Key, cancel: Cancel) -> (Publisher<T, E>, Self) {
+    pub(crate) fn channel(
+        id: SubmissionId,
+        key: Key,
+        shared: Weak<Shared>,
+    ) -> (Publisher<T, E>, Self) {
         let (sender, receiver) = oneshot::channel();
-        let (control, finished) = Control::new(id, key, cancel);
+        let (control, finished) = Control::new(id, key, shared);
         (Publisher { finished, sender }, Self { control, receiver })
     }
 
@@ -156,19 +164,17 @@ impl<T, E> Future for Handle<T, E> {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::sync::Arc;
 
-    use std::sync::{Arc, OnceLock};
-
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::TaskContext;
+    use crate::policy::{Backoff, Restart};
     use CancelResult::{Accepted, AlreadyRequested, Finished};
 
     const SECOND: Duration = Duration::from_secs(1);
-
-    fn no_cancel() -> Cancel {
-        Arc::new(|_, _| panic!("unexpected cancellation"))
-    }
 
     #[test]
     fn shutdown_keeps_the_value_or_the_original_error() {
@@ -236,7 +242,7 @@ mod tests {
 
         let id = SubmissionId(9);
         let key = Key::from("worker");
-        let (sender, mut handle) = Handle::<Saved, ()>::channel(id, key.clone(), no_cancel());
+        let (sender, mut handle) = Handle::<Saved, ()>::channel(id, key.clone(), Weak::new());
 
         tokio::select! {
             biased;
@@ -257,7 +263,7 @@ mod tests {
     #[tokio::test]
     async fn losing_the_sender_before_admission_reports_interruption() {
         let (sender, handle) =
-            Handle::<(), ()>::channel(SubmissionId(10), Key::from("worker"), no_cancel());
+            Handle::<(), ()>::channel(SubmissionId(10), Key::from("worker"), Weak::new());
         let id = handle.id();
         let key = handle.key().clone();
         let control = handle.control();
@@ -276,7 +282,7 @@ mod tests {
     async fn dropping_the_handle_leaves_the_producer_running() {
         let id = SubmissionId(11);
         let key = Key::from("worker");
-        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone(), no_cancel());
+        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone(), Weak::new());
 
         let control = handle.control();
         let worker = tokio::spawn(async move {
@@ -291,43 +297,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cancellation_and_completion_are_separate() {
-        let id = SubmissionId(12);
+    async fn controls_can_stop_a_worker_without_keeping_shared_alive() {
+        let shared = Shared::new();
+        let weak = Arc::downgrade(&shared);
         let key = Key::from("worker");
-        let first = Arc::new(OnceLock::new());
-        let seen = first.clone();
-        let cancel: Cancel = Arc::new(move |target, grace| {
-            assert_eq!(target, id);
-            if seen.set(grace).is_ok() {
-                Accepted
-            } else {
-                AlreadyRequested
+        let started = CancellationToken::new();
+        let signal = started.clone();
+        let task = move |ctx: TaskContext| {
+            signal.cancel();
+            async move {
+                ctx.cancelled().await;
+                sleep(2 * SECOND).await;
+                Ok::<_, ()>(42)
             }
-        });
-        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone(), cancel);
-        let a = handle.control();
-        let b = a.clone();
-
-        assert_eq!(a.cancel(SECOND), Accepted);
-        assert_eq!(handle.cancel(Duration::ZERO), AlreadyRequested);
-        assert_eq!(first.get(), Some(&SECOND));
-        assert!(!handle.is_finished());
-        assert!(timeout(SECOND, b.wait()).await.is_err());
-
-        let publish = async {
-            let done =
-                Completion::from_execution(id, key, 1, Some(StopReason::Requested), Some(Ok(42)));
-            sender.send(done).unwrap();
         };
-        timeout(SECOND, async {
-            tokio::join!(biased; a.wait(), b.wait(), publish);
+
+        let handle = shared
+            .submit(key, task, Restart::never(), Backoff::default(), None)
+            .unwrap();
+        let first = handle.control();
+        let second = first.clone();
+        started.cancelled().await;
+        drop(shared);
+
+        assert_eq!(first.cancel(5 * SECOND), Accepted);
+        assert_eq!(handle.cancel(Duration::ZERO), AlreadyRequested);
+        assert!(!handle.is_finished());
+        assert!(timeout(SECOND, second.wait()).await.is_err());
+
+        timeout(2 * SECOND, async {
+            tokio::join!(first.wait(), second.wait());
         })
         .await
         .unwrap();
 
         assert!(handle.is_finished());
-        assert_eq!(b.cancel(Duration::ZERO), Finished);
-        timeout(SECOND, a.wait()).await.unwrap();
-        assert_eq!(handle.await.result.unwrap(), 42);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(second.cancel(Duration::ZERO), Finished);
+        timeout(SECOND, first.wait()).await.unwrap();
+        let done = handle.await;
+        assert_eq!(done.stop_reason, Some(StopReason::Requested));
+        assert_eq!(done.result.unwrap(), 42);
     }
 }

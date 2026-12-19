@@ -45,13 +45,7 @@ impl Shared {
     {
         let (id, token) = self.registry.lock().unwrap().submit(key.clone())?;
 
-        let weak = Arc::downgrade(self);
-        let target = key.clone();
-        let cancel = Arc::new(move |id, grace| match weak.upgrade() {
-            Some(shared) => shared.cancel(&target, id, grace),
-            None => CancelResult::Finished,
-        });
-        let (publisher, handle) = Handle::channel(id, key.clone(), cancel);
+        let (publisher, handle) = Handle::channel(id, key.clone(), Arc::downgrade(self));
         let gate = Gate {
             shared: self.clone(),
             key: key.clone(),
@@ -73,7 +67,7 @@ impl Shared {
         Ok(handle)
     }
 
-    fn cancel(&self, key: &Key, id: SubmissionId, grace: Duration) -> CancelResult {
+    pub(crate) fn cancel(&self, key: &Key, id: SubmissionId, grace: Duration) -> CancelResult {
         let (result, wake) = self.registry.lock().unwrap().cancel(key, id, grace);
         if let Some(token) = wake {
             token.cancel();

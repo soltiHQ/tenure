@@ -1,9 +1,10 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::stop::Shared;
 use crate::{Key, SubmissionId};
 
 /// What happened to a cancellation request.
@@ -18,9 +19,6 @@ pub enum CancelResult {
     /// The submission has already finished.
     Finished,
 }
-
-// One dispatcher can serve every submission of a supervisor.
-pub(crate) type Cancel = Arc<dyn Fn(SubmissionId, Duration) -> CancelResult + Send + Sync>;
 
 /// Shared control of one submission, independent of its result type.
 ///
@@ -42,19 +40,19 @@ pub(crate) type Cancel = Arc<dyn Fn(SubmissionId, Duration) -> CancelResult + Se
 pub struct Control {
     id: SubmissionId,
     key: Key,
-    cancel: Cancel,
+    shared: Weak<Shared>,
     finished: CancellationToken,
 }
 
 impl Control {
-    pub(crate) fn new(id: SubmissionId, key: Key, cancel: Cancel) -> (Self, DropGuard) {
+    pub(crate) fn new(id: SubmissionId, key: Key, shared: Weak<Shared>) -> (Self, DropGuard) {
         let finished = CancellationToken::new();
         let guard = finished.clone().drop_guard();
         (
             Self {
                 id,
                 key,
-                cancel,
+                shared,
                 finished,
             },
             guard,
@@ -78,7 +76,10 @@ impl Control {
         if self.is_finished() {
             return CancelResult::Finished;
         }
-        (self.cancel)(self.id, grace)
+        match self.shared.upgrade() {
+            Some(shared) => shared.cancel(&self.key, self.id, grace),
+            None => CancelResult::Finished,
+        }
     }
 
     /// Returns whether the submission has finished.
