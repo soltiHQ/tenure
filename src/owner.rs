@@ -103,7 +103,7 @@ pub(crate) async fn run<J: Task>(
     }
 }
 
-fn drop_safely<T>(value: T) {
+pub(crate) fn drop_safely<T>(value: T) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
         attempt::discard(payload);
     }
@@ -178,10 +178,10 @@ mod tests {
         }
 
         fn waiting(&mut self, _: Decision, delay: Duration) -> ControlFlow<()> {
+            self.waits.push(delay);
             if matches!(self.stop_at, Some(StopAt::Wait)) {
                 return Break(());
             }
-            self.waits.push(delay);
             Continue(())
         }
     }
@@ -231,7 +231,6 @@ mod tests {
     async fn stop_before_wait_keeps_the_result() {
         for stop in [StopAt::Finish, StopAt::Wait] {
             let mut host = FakeHost::new();
-            host.stop_at = Some(stop);
             let mut task = |_: TaskContext| ready(Err::<(), _>(42));
             let mut called = false;
             let mut policy = |_: &Attempt<'_, (), i32>| {

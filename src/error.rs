@@ -79,6 +79,14 @@ pub enum TaskError<E> {
         reason: StopReason,
     },
 
+    /// The retry policy or backoff panicked while deciding what to do next.
+    #[error("retry logic panicked: {reason}")]
+    #[non_exhaustive]
+    PolicyPanicked {
+        /// The panic message.
+        reason: String,
+    },
+
     /// Execution ended without a result or a recorded stop request.
     #[error("task execution was interrupted")]
     Interrupted,
