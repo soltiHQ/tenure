@@ -28,6 +28,9 @@ mod owner;
 )]
 mod stop;
 
+mod control;
+pub use control::{CancelResult, Control};
+
 mod submission;
 pub use submission::{Completion, Handle, SubmissionId};
 

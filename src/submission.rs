@@ -1,9 +1,12 @@
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tokio_util::sync::DropGuard;
 
-use crate::{AttemptError, Key, StopReason, TaskError};
+use crate::control::Cancel;
+use crate::{AttemptError, CancelResult, Control, Key, StopReason, TaskError};
 
 /// Identifies one accepted submission within a supervisor.
 ///
@@ -29,7 +32,7 @@ pub struct Completion<T, E> {
     /// The ID assigned when this submission was accepted.
     pub id: SubmissionId,
 
-    /// The key shared by it's attempts.
+    /// The key shared by its attempts.
     pub key: Key,
 
     /// Number of attempts admitted, saturating at `u32::MAX`.
@@ -66,10 +69,25 @@ impl<T, E> Completion<T, E> {
     }
 }
 
-/// The solo receiver of a submission's [`Completion`].
+/// Publishes completion after cleanup, even if the handle was dropped.
+pub(crate) struct Publisher<T, E> {
+    // Wake observers before the result receiver, including on early drop.
+    finished: DropGuard,
+    sender: oneshot::Sender<Completion<T, E>>,
+}
+
+impl<T, E> Publisher<T, E> {
+    #[cfg_attr(not(test), expect(dead_code, reason = "Owner is not wired up yet"))]
+    pub(crate) fn send(self, done: Completion<T, E>) -> Result<(), Completion<T, E>> {
+        drop(self.finished);
+        self.sender.send(done)
+    }
+}
+
+/// The sole receiver of a submission's [`Completion`].
 ///
-/// Dropping a handle discards the right to receive the result. The
-/// submission continues under the supervisor's control.
+/// Dropping the handle detaches the receiver. Other controls remain valid.
+/// Use `&mut handle` in [`tokio::select!`] to keep it if another branch wins.
 ///
 /// # Examples
 ///
@@ -83,30 +101,44 @@ impl<T, E> Completion<T, E> {
 #[derive(Debug)]
 #[must_use = "dropping the handle detaches from the submission"]
 pub struct Handle<T, E> {
-    id: SubmissionId,
-    key: Key,
+    control: Control,
     receiver: oneshot::Receiver<Completion<T, E>>,
 }
 
 impl<T, E> Handle<T, E> {
-    /// Once admitted, a submission must publish its completion even on abort.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Supervisor is not wired up yet")
     )]
-    pub(crate) fn channel(id: SubmissionId, key: Key) -> (oneshot::Sender<Completion<T, E>>, Self) {
+    pub(crate) fn channel(id: SubmissionId, key: Key, cancel: Cancel) -> (Publisher<T, E>, Self) {
         let (sender, receiver) = oneshot::channel();
-        (sender, Self { id, key, receiver })
+        let (control, finished) = Control::new(id, key, cancel);
+        (Publisher { finished, sender }, Self { control, receiver })
     }
 
     /// Returns the ID of this submission.
     pub fn id(&self) -> SubmissionId {
-        self.id
+        self.control.id()
     }
 
     /// Returns the key shared by all attempts.
     pub fn key(&self) -> &Key {
-        &self.key
+        self.control.key()
+    }
+
+    /// Returns an independent control for this submission.
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    /// Requests cancellation without giving up the result.
+    pub fn cancel(&self, grace: Duration) -> CancelResult {
+        self.control.cancel(grace)
+    }
+
+    /// Returns whether this submission has finished.
+    pub fn is_finished(&self) -> bool {
+        self.control.is_finished()
     }
 }
 
@@ -116,7 +148,7 @@ impl<T, E> Future for Handle<T, E> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let received = ready!(Pin::new(&mut self.receiver).poll(cx));
         Poll::Ready(received.unwrap_or_else(|_| {
-            Completion::from_execution(self.id, self.key.clone(), 0, None, None)
+            Completion::from_execution(self.id(), self.key().clone(), 0, None, None)
         }))
     }
 }
@@ -125,7 +157,18 @@ impl<T, E> Future for Handle<T, E> {
 mod tests {
     use std::assert_matches;
 
+    use std::sync::{Arc, OnceLock};
+
+    use tokio::time::timeout;
+
     use super::*;
+    use CancelResult::{Accepted, AlreadyRequested, Finished};
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn no_cancel() -> Cancel {
+        Arc::new(|_, _| panic!("unexpected cancellation"))
+    }
 
     #[test]
     fn shutdown_keeps_the_value_or_the_original_error() {
@@ -193,7 +236,7 @@ mod tests {
 
         let id = SubmissionId(9);
         let key = Key::from("worker");
-        let (sender, mut handle) = Handle::<Saved, ()>::channel(id, key.clone());
+        let (sender, mut handle) = Handle::<Saved, ()>::channel(id, key.clone(), no_cancel());
 
         tokio::select! {
             biased;
@@ -213,10 +256,13 @@ mod tests {
 
     #[tokio::test]
     async fn losing_the_sender_before_admission_reports_interruption() {
-        let (sender, handle) = Handle::<(), ()>::channel(SubmissionId(10), Key::from("worker"));
+        let (sender, handle) =
+            Handle::<(), ()>::channel(SubmissionId(10), Key::from("worker"), no_cancel());
         let id = handle.id();
         let key = handle.key().clone();
+        let control = handle.control();
         drop(sender);
+        timeout(SECOND, control.wait()).await.unwrap();
 
         let done = handle.await;
         assert_eq!(done.id, id);
@@ -230,15 +276,58 @@ mod tests {
     async fn dropping_the_handle_leaves_the_producer_running() {
         let id = SubmissionId(11);
         let key = Key::from("worker");
-        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone());
+        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone(), no_cancel());
 
+        let control = handle.control();
         let worker = tokio::spawn(async move {
             let done = Completion::from_execution(id, key, 1, None, Some(Ok(42)));
             sender.send(done)
         });
 
         drop(handle);
+        timeout(SECOND, control.wait()).await.unwrap();
         let undelivered = worker.await.unwrap().unwrap_err();
         assert_eq!(undelivered.result.unwrap(), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_and_completion_are_separate() {
+        let id = SubmissionId(12);
+        let key = Key::from("worker");
+        let first = Arc::new(OnceLock::new());
+        let seen = first.clone();
+        let cancel: Cancel = Arc::new(move |target, grace| {
+            assert_eq!(target, id);
+            if seen.set(grace).is_ok() {
+                Accepted
+            } else {
+                AlreadyRequested
+            }
+        });
+        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone(), cancel);
+        let a = handle.control();
+        let b = a.clone();
+
+        assert_eq!(a.cancel(SECOND), Accepted);
+        assert_eq!(handle.cancel(Duration::ZERO), AlreadyRequested);
+        assert_eq!(first.get(), Some(&SECOND));
+        assert!(!handle.is_finished());
+        assert!(timeout(SECOND, b.wait()).await.is_err());
+
+        let publish = async {
+            let done =
+                Completion::from_execution(id, key, 1, Some(StopReason::Requested), Some(Ok(42)));
+            sender.send(done).unwrap();
+        };
+        timeout(SECOND, async {
+            tokio::join!(biased; a.wait(), b.wait(), publish);
+        })
+        .await
+        .unwrap();
+
+        assert!(handle.is_finished());
+        assert_eq!(b.cancel(Duration::ZERO), Finished);
+        timeout(SECOND, a.wait()).await.unwrap();
+        assert_eq!(handle.await.result.unwrap(), 42);
     }
 }
