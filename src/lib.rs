@@ -34,6 +34,12 @@ pub use control::{CancelResult, Control};
 mod submission;
 pub use submission::{Completion, Handle, SubmissionId};
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "The registry is not wired up yet")
+)]
+mod state;
+
 pub mod policy;
 
 mod task;
