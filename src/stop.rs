@@ -1,151 +1,40 @@
-use std::collections::BTreeMap;
+use std::future::{pending, poll_fn};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::Notify;
-use tokio::task::{AbortHandle, Id, JoinHandle};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::control::Cancel;
 use crate::owner::{Exit, Host, drop_safely, lifecycle};
 use crate::policy::{Attempt, Decision, Policy, RetryDelay};
+use crate::registry::{Registry, RegistryError};
 use crate::submission::Publisher;
-use crate::{
-    CancelResult, Completion, Handle, Key, StopReason, SubmissionId, Task, TaskContext, TaskError,
-};
+use crate::{CancelResult, Completion, Handle, Key, SubmissionId, Task, TaskContext, TaskError};
 
-type Timer = (Instant, Id);
-
-#[derive(Default)]
-struct Queue {
-    entries: Mutex<BTreeMap<Timer, AbortHandle>>,
-    changed: Notify,
-}
-
-impl Queue {
-    async fn drive(self: Arc<Self>) {
-        loop {
-            let next = {
-                let mut entries = self.entries.lock().unwrap();
-                match entries.first_key_value() {
-                    None => None,
-                    Some((&(at, _), _)) if at > Instant::now() => Some(at),
-                    Some(_) => {
-                        let (_, handle) = entries.pop_first().unwrap();
-                        drop(entries);
-                        handle.abort();
-                        continue;
-                    }
-                }
-            };
-
-            match next {
-                None => self.changed.notified().await,
-                Some(at) => tokio::select! {
-                    () = self.changed.notified() => {},
-                    () = sleep_until(at) => {},
-                },
-            }
-        }
-    }
-}
-
-/// One timer driver shared by all owners in this group.
-pub(crate) struct StopGroup {
-    queue: Arc<Queue>,
+pub(crate) struct Shared {
+    registry: Mutex<Registry>,
     runtime: tokio::runtime::Handle,
-    driver: JoinHandle<()>,
 }
 
-impl Drop for StopGroup {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
-}
-
-// The first stop request and normal exit compete for the same cell.
-enum Mark {
-    Exited,
-    Requested {
-        reason: StopReason,
-        timer: Option<Timer>,
-    },
-}
-
-#[derive(Default)]
-struct Signal {
-    mark: OnceLock<Mark>,
-    token: CancellationToken,
-}
-
-pub(crate) struct StopHandle {
-    signal: Arc<Signal>,
-    abort: AbortHandle,
-    queue: Arc<Queue>,
-}
-
-impl StopHandle {
-    /// The first request wins. A request is not proof of termination.
-    pub(crate) fn request(&self, reason: StopReason, grace: Duration) -> CancelResult {
-        // Keep publication and insertion together so finish cannot miss the timer.
-        let mut entries = self.queue.entries.lock().unwrap();
-        let timer = if grace.is_zero() {
-            None
-        } else {
-            Instant::now()
-                .checked_add(grace)
-                .map(|at| (at, self.abort.id()))
-        };
-
-        if self
-            .signal
-            .mark
-            .set(Mark::Requested { reason, timer })
-            .is_err()
-        {
-            if self.abort.is_finished() || matches!(self.signal.mark.get(), Some(Mark::Exited)) {
-                return CancelResult::Finished;
-            }
-            return CancelResult::AlreadyRequested;
-        }
-        if let Some(key) = timer {
-            entries.insert(key, self.abort.clone());
-        }
-        drop(entries);
-
-        if timer.is_some() {
-            self.queue.changed.notify_one();
-        }
-        if grace.is_zero() {
-            self.abort.abort();
-        }
-        self.signal.token.cancel();
-        CancelResult::Accepted
-    }
-}
-
-impl StopGroup {
+impl Shared {
     pub(crate) fn new() -> Arc<Self> {
-        let queue = Arc::new(Queue::default());
-        let runtime = tokio::runtime::Handle::current();
-        let driver = runtime.spawn(queue.clone().drive());
         Arc::new(Self {
-            queue,
-            runtime,
-            driver,
+            registry: Mutex::default(),
+            runtime: tokio::runtime::Handle::current(),
         })
     }
 
-    pub(crate) fn spawn<J, P, B>(
+    pub(crate) fn submit<J, P, B>(
         self: &Arc<Self>,
-        gate: Gate<J::Output, J::Error>,
+        key: Key,
         task: J,
         policy: P,
         backoff: B,
         limit: Option<Duration>,
-    ) -> (StopHandle, JoinHandle<()>)
+    ) -> Result<Handle<J::Output, J::Error>, RegistryError>
     where
         J: Task + Send + 'static,
         J::Future: Send,
@@ -154,58 +43,81 @@ impl StopGroup {
         P: Policy<J::Output, J::Error> + Send + 'static,
         B: RetryDelay + Send + 'static,
     {
-        let signal = gate.signal.clone();
-        let stops = self.clone();
-        let owner = lifecycle::prepare(gate, task, policy, backoff, limit, move |gate, exit| {
-            let reason = stops.finish(&gate.signal);
-            gate.publish(reason, exit);
+        let (id, token) = self.registry.lock().unwrap().submit(key.clone())?;
+
+        let weak = Arc::downgrade(self);
+        let target = key.clone();
+        let cancel = Arc::new(move |id, grace| match weak.upgrade() {
+            Some(shared) => shared.cancel(&target, id, grace),
+            None => CancelResult::Finished,
         });
-        let join = self.runtime.spawn(owner);
-        let stop = StopHandle {
-            signal,
-            abort: join.abort_handle(),
-            queue: self.queue.clone(),
+        let (publisher, handle) = Handle::channel(id, key.clone(), cancel);
+        let gate = Gate {
+            shared: self.clone(),
+            key: key.clone(),
+            id,
+            admitted: 0,
+            publisher,
         };
-        (stop, join)
+
+        // Arm cleanup before handing the future to the runtime.
+        let owner = lifecycle::prepare(gate, task, policy, backoff, limit, Gate::finish);
+        let shared = self.clone();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                () = shared.expired(&key, id, token) => {}
+                () = owner => {}
+            }
+        });
+        Ok(handle)
     }
 
-    fn finish(&self, signal: &Signal) -> Option<StopReason> {
-        match signal.mark.get_or_init(|| Mark::Exited) {
-            Mark::Exited => None,
-            Mark::Requested { reason, timer } => {
-                if let Some(key) = timer {
-                    self.queue.entries.lock().unwrap().remove(key);
-                    self.queue.changed.notify_one();
-                }
-                Some(*reason)
-            }
+    fn cancel(&self, key: &Key, id: SubmissionId, grace: Duration) -> CancelResult {
+        let (result, wake) = self.registry.lock().unwrap().cancel(key, id, grace);
+        if let Some(token) = wake {
+            token.cancel();
         }
+        result
+    }
+
+    async fn expired(&self, key: &Key, id: SubmissionId, token: CancellationToken) {
+        token.cancelled().await;
+        let deadline = self.registry.lock().unwrap().deadline(key, id);
+        let Some(at) = deadline else {
+            return pending().await;
+        };
+
+        // Another wakeup may reach us before the timer fires.
+        let mut timer = pin!(async { sleep_until(at).await });
+        poll_fn(|cx| {
+            if Instant::now() >= at {
+                Poll::Ready(())
+            } else {
+                timer.as_mut().poll(cx)
+            }
+        })
+        .await
     }
 }
 
-/// Connects admission and completion for one submission.
-pub(crate) struct Gate<T, E> {
-    id: SubmissionId,
+struct Gate<T, E> {
+    shared: Arc<Shared>,
     key: Key,
-    signal: Arc<Signal>,
+    id: SubmissionId,
     admitted: u32,
     publisher: Publisher<T, E>,
 }
 
 impl<T, E> Gate<T, E> {
-    pub(crate) fn new(id: SubmissionId, key: Key, cancel: Cancel) -> (Self, Handle<T, E>) {
-        let (publisher, handle) = Handle::channel(id, key.clone(), cancel);
-        let gate = Self {
-            id,
-            key,
-            signal: Arc::default(),
-            admitted: 0,
-            publisher,
-        };
-        (gate, handle)
-    }
-
-    fn publish(self, stop_reason: Option<StopReason>, exit: Option<Exit<T, E>>) {
+    fn finish(self, exit: Option<Exit<T, E>>) {
+        let finish = self
+            .shared
+            .registry
+            .lock()
+            .unwrap()
+            .finish(&self.key, self.id);
+        let stop_reason = finish.and_then(|f| f.reason);
         let done = match exit {
             Some(Exit::Finished { attempts, result }) => {
                 Completion::from_execution(self.id, self.key, attempts, stop_reason, Some(result))
@@ -227,25 +139,24 @@ impl<T, E> Gate<T, E> {
     }
 
     fn check(&self) -> ControlFlow<()> {
-        if self.signal.mark.get().is_some() {
-            ControlFlow::Break(())
-        } else {
+        let registry = self.shared.registry.lock().unwrap();
+        if registry.running(&self.key, self.id).is_some() {
             ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
     }
 }
 
 impl<T, E> Host for Gate<T, E> {
     async fn begin_attempt(&mut self, number: u32) -> Option<TaskContext> {
-        // This check admits the attempt before any user code runs.
-        if self.check().is_break() {
-            return None;
-        }
+        let registry = self.shared.registry.lock().unwrap();
+        let token = registry.running(&self.key, self.id)?.clone();
         self.admitted = number;
         Some(TaskContext {
             key: self.key.clone(),
             attempt: number,
-            token: self.signal.token.clone(),
+            token,
         })
     }
 
@@ -261,219 +172,149 @@ impl<T, E> Host for Gate<T, E> {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::future::{pending, ready};
-
-    use tokio::time::{advance, sleep, timeout};
+    use std::future::ready;
+    use tokio::time::{advance, timeout};
 
     use super::*;
+    use crate::StopReason;
     use crate::policy::{Backoff, Restart};
     use CancelResult::{Accepted, AlreadyRequested, Finished};
 
     const SECOND: Duration = Duration::from_secs(1);
 
-    fn submission<T, E>(id: u64, key: &str) -> (Gate<T, E>, Handle<T, E>) {
-        Gate::new(
-            SubmissionId(id),
-            Key::from(key),
-            Arc::new(|_, _| panic!("unexpected cancel")),
-        )
-    }
-
-    async fn stubborn(started: CancellationToken, cleanup: CancellationToken) -> Result<(), ()> {
-        let _guard = cleanup.drop_guard();
-        started.cancel();
-        loop {
-            sleep(SECOND).await;
-        }
+    async fn ok(_: TaskContext) -> Result<u32, ()> {
+        Ok(42)
     }
 
     #[tokio::test(start_paused = true)]
-    async fn grace_expires_once_then_abort_runs_cleanup() {
-        let stops = StopGroup::new();
-        let target = Arc::new(OnceLock::<StopHandle>::new());
-        let slot = target.clone();
-        let cancel: Cancel = Arc::new(move |id, grace| {
-            assert_eq!(id, SubmissionId(7));
-            slot.get().unwrap().request(StopReason::Requested, grace)
-        });
-        let (gate, handle) = Gate::new(SubmissionId(7), Key::from("worker"), cancel);
-        let control = handle.control();
+    async fn grace_keeps_the_key_until_cleanup() {
+        let shared = Shared::new();
+        let key = Key::from("worker");
         let started = CancellationToken::new();
         let signal = started.clone();
         let dropped = CancellationToken::new();
-        let cleanup = dropped.clone();
-        let (stop, join) = stops.spawn(
-            gate,
-            move |_: TaskContext| stubborn(signal.clone(), cleanup.clone()),
-            Restart::always(SECOND),
-            Backoff::default(),
-            None,
-        );
-        assert!(target.set(stop).is_ok());
+        let guard = dropped.clone().drop_guard();
+        let task = move |_: TaskContext| {
+            let _keep = &guard;
+            signal.cancel();
+            pending::<Result<(), ()>>()
+        };
+        let policy = Restart::never();
+        let handle = shared
+            .submit(key.clone(), task, policy, Backoff::default(), None)
+            .unwrap();
+        let control = handle.control();
         started.cancelled().await;
         let start = Instant::now();
-
         assert_eq!(control.cancel(5 * SECOND), Accepted);
         advance(4 * SECOND).await;
-        tokio::task::yield_now().await;
-        assert!(!control.is_finished());
         assert_eq!(handle.cancel(10 * SECOND), AlreadyRequested);
-
+        let submit = || shared.submit(key.clone(), ok, Restart::never(), Backoff::default(), None);
+        assert_eq!(submit().unwrap_err(), RegistryError::KeyBusy);
         timeout(2 * SECOND, control.wait()).await.unwrap();
-        assert!(dropped.is_cancelled());
         assert_eq!(start.elapsed(), 5 * SECOND);
+        assert!(dropped.is_cancelled());
+        let next = submit().unwrap();
+        assert_eq!(control.cancel(Duration::ZERO), Finished);
+        assert_eq!(next.await.result.unwrap(), 42);
         let done = handle.await;
-        assert_eq!(done.id, SubmissionId(7));
-        assert_eq!(done.key.as_str(), "worker");
         assert_eq!(done.attempts, 1);
         assert_eq!(done.stop_reason, Some(StopReason::Requested));
         assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
-        assert!(join.await.unwrap_err().is_cancelled());
-        assert_eq!(control.cancel(Duration::ZERO), Finished);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cooperative_exit_keeps_its_result_and_disarms_abort() {
-        let stops = StopGroup::new();
-        for grace in [10 * SECOND, Duration::MAX] {
-            let (gate, handle) = submission(1, "flush");
+    async fn a_result_is_preserved_before_grace_expires() {
+        let tick = Duration::from_micros(100);
+        for grace in [Duration::ZERO, tick, SECOND, Duration::MAX] {
             let started = CancellationToken::new();
-            let signal = started.clone();
-            let (stop, join) = stops.spawn(
-                gate,
-                move |ctx: TaskContext| {
-                    let signal = signal.clone();
-                    async move {
-                        signal.cancel();
-                        ctx.cancelled().await;
-                        sleep(SECOND).await;
-                        Ok::<_, ()>(42)
-                    }
-                },
-                Restart::always(SECOND),
-                Backoff::default(),
-                None,
-            );
+            let stopping = CancellationToken::new();
+            let release = CancellationToken::new();
+            let signals = (started.clone(), stopping.clone(), release.clone());
+            let task = move |ctx: TaskContext| {
+                let (started, stopping, release) = signals.clone();
+                async move {
+                    started.cancel();
+                    ctx.cancelled().await;
+                    stopping.cancel();
+                    release.cancelled().await;
+                    Ok::<_, ()>(42)
+                }
+            };
+            let key = Key::from("flush");
+            let policy = Restart::always(SECOND);
+            let handle = Shared::new()
+                .submit(key, task, policy, Backoff::default(), None)
+                .unwrap();
             started.cancelled().await;
-            let start = Instant::now();
-            assert_eq!(stop.request(StopReason::Replaced, grace), Accepted);
-            let done = timeout(2 * SECOND, handle).await.unwrap();
-            assert_eq!(done.stop_reason, Some(StopReason::Replaced));
+            assert_eq!(handle.cancel(grace), Accepted);
+            if !grace.is_zero() {
+                stopping.cancelled().await;
+                advance(tick).await;
+                release.cancel();
+            }
+            let done = timeout(SECOND, handle).await.unwrap();
             assert_eq!(done.attempts, 1);
-            assert_eq!(done.result.unwrap(), 42);
-            join.await.unwrap();
-            assert_eq!(start.elapsed(), SECOND);
-            assert!(stops.queue.entries.lock().unwrap().is_empty());
-            assert_eq!(stop.request(StopReason::Shutdown, SECOND), Finished);
+            assert_eq!(done.stop_reason, Some(StopReason::Requested));
+            if grace > tick {
+                assert_eq!(done.result.unwrap(), 42);
+            } else {
+                assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
+            }
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn zero_grace_aborts_before_the_first_poll() {
-        let (gate, handle) = submission(1, "never");
-        let (stop, join) = StopGroup::new().spawn(
-            gate,
-            |_: TaskContext| ready(Ok::<_, ()>(())),
-            Restart::never(),
-            Backoff::default(),
-            None,
-        );
-        let start = Instant::now();
-        let result = stop.request(StopReason::Requested, Duration::ZERO);
+    async fn stop_before_admission_does_not_need_a_wakeup() {
+        let shared = Shared::new();
+        let key = Key::from("worker");
+        let policy = Restart::never();
+        let handle = shared
+            .submit(key.clone(), ok, policy, Backoff::default(), None)
+            .unwrap();
+        let (result, wake) = shared
+            .registry
+            .lock()
+            .unwrap()
+            .cancel(&key, handle.id(), SECOND);
         assert_eq!(result, Accepted);
-        assert!(join.await.unwrap_err().is_cancelled());
-        assert_eq!(start.elapsed(), Duration::ZERO);
         let done = handle.await;
+        assert!(!wake.unwrap().is_cancelled());
         assert_eq!(done.attempts, 0);
         assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stop_during_backoff_counts_only_admitted_attempts() {
-        let (gate, handle) = submission(1, "retry");
+    async fn stopping_in_backoff_preserves_the_attempt_count() {
         let waiting = CancellationToken::new();
         let signal = waiting.clone();
-        let (stop, join) = StopGroup::new().spawn(
-            gate,
-            |_: TaskContext| ready(Err::<(), _>(503)),
-            Restart::on_failure(),
-            move |failures| {
-                if failures == 0 {
-                    return Duration::ZERO;
-                }
-                signal.cancel();
-                Duration::MAX
-            },
-            None,
-        );
+        let backoff = move |failures| {
+            if failures == 0 {
+                return Duration::ZERO;
+            }
+            signal.cancel();
+            Duration::MAX
+        };
+        let task = |_: TaskContext| ready(Err::<(), _>(503));
+        let key = Key::from("retry");
+        let handle = Shared::new()
+            .submit(key, task, Restart::on_failure(), backoff, None)
+            .unwrap();
         waiting.cancelled().await;
-        assert_eq!(stop.request(StopReason::Shutdown, SECOND), Accepted);
-        timeout(SECOND, join).await.unwrap().unwrap();
-        let done = handle.await;
+        assert_eq!(handle.cancel(5 * SECOND), Accepted);
+        let done = timeout(SECOND, handle).await.unwrap();
         assert_eq!(done.attempts, 2);
-        assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
         assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
     }
 
     #[tokio::test]
-    async fn policy_panic_is_distinct_from_task_failure() {
-        let (gate, handle) = submission(1, "retry");
-        let (stop, join) = StopGroup::new().spawn(
-            gate,
-            |_: TaskContext| ready(Err::<(), _>(503)),
-            |_: &Attempt<'_, (), i32>| -> Decision { panic!("policy") },
-            Backoff::default(),
-            None,
-        );
-        join.await.unwrap();
+    async fn policy_panics_are_distinct_from_task_failures() {
+        let policy = |_: &Attempt<'_, u32, ()>| -> Decision { panic!("policy") };
+        let key = Key::from("panic");
+        let handle = Shared::new()
+            .submit(key, ok, policy, Backoff::default(), None)
+            .unwrap();
         let done = handle.await;
-        assert_eq!(done.attempts, 1);
         assert_matches!(done.result, Err(TaskError::PolicyPanicked { reason }) if reason == "policy");
-        assert_eq!(stop.request(StopReason::Requested, SECOND), Finished);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_earlier_timer_wakes_the_driver_and_ties_are_distinct() {
-        let stops = StopGroup::new();
-        let start = Instant::now();
-        async fn blocked(
-            stops: &Arc<StopGroup>,
-            id: u64,
-            key: &str,
-        ) -> (StopHandle, JoinHandle<()>) {
-            let started = CancellationToken::new();
-            let signal = started.clone();
-            let (gate, _handle) = submission(id, key);
-            let pair = stops.spawn(
-                gate,
-                move |_: TaskContext| {
-                    signal.cancel();
-                    pending::<Result<(), ()>>()
-                },
-                Restart::never(),
-                Backoff::default(),
-                None,
-            );
-            started.cancelled().await;
-            pair
-        }
-
-        let (a, first) = blocked(&stops, 1, "a").await;
-        assert_eq!(a.request(StopReason::Requested, 10 * SECOND), Accepted);
-        advance(SECOND).await;
-
-        let (b, second) = blocked(&stops, 2, "b").await;
-        let (c, third) = blocked(&stops, 3, "c").await;
-        assert_eq!(b.request(StopReason::Requested, 2 * SECOND), Accepted);
-        assert_eq!(c.request(StopReason::Requested, 2 * SECOND), Accepted);
-        for join in [second, third] {
-            let result = timeout(3 * SECOND, join).await.unwrap();
-            assert!(result.unwrap_err().is_cancelled());
-        }
-        assert_eq!(start.elapsed(), 3 * SECOND);
-        assert!(!first.is_finished());
-        let result = timeout(8 * SECOND, first).await.unwrap();
-        assert!(result.unwrap_err().is_cancelled());
-        assert_eq!(start.elapsed(), 10 * SECOND);
     }
 }
