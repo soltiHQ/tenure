@@ -8,11 +8,14 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::owner::{Exit, Host, drop_safely, lifecycle};
+use crate::owner::{Exit, Host, drop_safely};
 use crate::policy::{Attempt, Decision, Policy, RetryDelay};
 use crate::registry::{Registry, RegistryError};
 use crate::submission::Publisher;
 use crate::{CancelResult, Completion, Handle, Key, SubmissionId, Task, TaskContext, TaskError};
+
+mod prepared;
+use prepared::Prepared;
 
 pub(crate) struct Shared {
     registry: Mutex<Registry>,
@@ -46,24 +49,15 @@ impl Shared {
         let (id, token) = self.registry.lock().unwrap().submit(key.clone())?;
 
         let (publisher, handle) = Handle::channel(id, key.clone(), Arc::downgrade(self));
-        let gate = Gate {
-            shared: self.clone(),
-            key: key.clone(),
-            id,
-            admitted: 0,
+        let prepared = Prepared {
+            key,
+            task,
+            policy,
+            backoff,
+            limit,
             publisher,
         };
-
-        // Arm cleanup before handing the future to the runtime.
-        let owner = lifecycle::prepare(gate, task, policy, backoff, limit, Gate::finish);
-        let shared = self.clone();
-        self.runtime.spawn(async move {
-            tokio::select! {
-                biased;
-                () = shared.expired(&key, id, token) => {}
-                () = owner => {}
-            }
-        });
+        prepared.launch(id, self, token);
         Ok(handle)
     }
 
