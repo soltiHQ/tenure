@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Weak;
 use std::time::Duration;
 
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::stop::Shared;
 use crate::{Key, SubmissionId};
@@ -45,18 +45,18 @@ pub struct Control {
 }
 
 impl Control {
-    pub(crate) fn new(id: SubmissionId, key: Key, shared: Weak<Shared>) -> (Self, DropGuard) {
-        let finished = CancellationToken::new();
-        let guard = finished.clone().drop_guard();
-        (
-            Self {
-                id,
-                key,
-                shared,
-                finished,
-            },
-            guard,
-        )
+    pub(crate) fn new(
+        id: SubmissionId,
+        key: Key,
+        shared: Weak<Shared>,
+        finished: CancellationToken,
+    ) -> Self {
+        Self {
+            id,
+            key,
+            shared,
+            finished,
+        }
     }
 
     /// Returns the ID of the submission under control.

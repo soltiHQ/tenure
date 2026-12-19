@@ -123,7 +123,8 @@ mod tests {
         let shared = Shared::new();
         let key = Key::from("report");
         let (id, token) = shared.registry.lock().unwrap().submit(key.clone()).unwrap();
-        let (publisher, handle) = Handle::channel(id, key.clone(), Arc::downgrade(&shared));
+        let (publisher, bind) = Handle::channel(key.clone(), Arc::downgrade(&shared));
+        let handle = bind(id);
         let work: Box<dyn Pending> = Box::new(Prepared {
             key,
             task: |ctx: TaskContext| ready(Ok::<_, ()>(ctx.attempt())),
@@ -145,7 +146,8 @@ mod tests {
         for why in [Skipped::Cancelled, Skipped::Superseded] {
             let id = SubmissionId(7);
             let key = Key::from("report");
-            let (publisher, handle) = Handle::channel(id, key.clone(), Weak::new());
+            let (publisher, bind) = Handle::channel(key.clone(), Weak::new());
+            let handle = bind(id);
             let control = handle.control();
             let cleaned = CancellationToken::new();
             let guard = DropGuard::new(cleaned.clone(), move |signal| {

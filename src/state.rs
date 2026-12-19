@@ -2,35 +2,42 @@ use std::time::Duration;
 
 use crate::{CancelResult, StopReason, SubmissionId};
 
-/// Ownership of a single key. Vacant corresponds to an absent registry entry.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum KeyState {
+pub(crate) struct Reservation<P> {
+    pub(crate) id: SubmissionId,
+    pub(crate) work: P,
+}
+
+/// Ownership of a single key. Only a waiting submission lives here.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyState<P> {
     Vacant,
     Occupied(SubmissionId),
     Stopping {
         owner: SubmissionId,
         reason: StopReason,
         grace: Duration,
-        pending: Option<SubmissionId>,
+        pending: Option<Reservation<P>>,
     },
 }
 
-/// The result of a replacement request for one key.
+/// Return rejected or displaced work to the caller.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
-pub(crate) enum Replacement {
-    /// The target does not match or the new ID is already in use.
-    Rejected,
-    /// Initiate the owner's first stop.
+pub(crate) enum Replacement<P> {
+    Rejected(Reservation<P>),
     StopOwner,
-    /// The owner is already stopping. Keep its original stop request.
     Reserved,
-    /// Complete the displaced submission without starting it.
-    Superseded(SubmissionId),
+    Superseded(Reservation<P>),
 }
 
-impl KeyState {
-    /// Reserves a free key for a fresh submission.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Release<P> {
+    pub(crate) reason: Option<StopReason>,
+    pub(crate) next: Option<Reservation<P>>,
+}
+
+impl<P> KeyState<P> {
     #[must_use]
     pub(crate) fn submit(&mut self, id: SubmissionId) -> bool {
         if !matches!(self, Self::Vacant) {
@@ -40,16 +47,15 @@ impl KeyState {
         true
     }
 
-    /// Replaces the pending submission if present, otherwise the owner.
-    /// The caller supplies a fresh ID for the new submission.
+    /// Target the pending submission if present, otherwise the owner.
     pub(crate) fn replace(
         &mut self,
         target: SubmissionId,
-        next: SubmissionId,
+        next: Reservation<P>,
         grace: Duration,
-    ) -> Replacement {
-        if next == target {
-            return Replacement::Rejected;
+    ) -> Replacement<P> {
+        if target == next.id {
+            return Replacement::Rejected(next);
         }
 
         match self {
@@ -62,20 +68,27 @@ impl KeyState {
                 };
                 Replacement::StopOwner
             }
-            Self::Stopping { owner, pending, .. }
-                if *owner != next && pending.unwrap_or(*owner) == target =>
-            {
+            Self::Stopping { owner, pending, .. } => {
+                let expected = pending.as_ref().map_or(*owner, |p| p.id);
+                if target != expected || next.id == *owner {
+                    return Replacement::Rejected(next);
+                }
+
                 match pending.replace(next) {
-                    Some(id) => Replacement::Superseded(id),
+                    Some(old) => Replacement::Superseded(old),
                     None => Replacement::Reserved,
                 }
             }
-            _ => Replacement::Rejected,
+            _ => Replacement::Rejected(next),
         }
     }
 
-    /// Cancelling a pending submission leaves the owner's stop intact.
-    pub(crate) fn cancel(&mut self, target: SubmissionId, grace: Duration) -> CancelResult {
+    /// Taking the reservation leaves the owner's stop intact.
+    pub(crate) fn cancel(
+        &mut self,
+        target: SubmissionId,
+        grace: Duration,
+    ) -> (CancelResult, Option<Reservation<P>>) {
         match self {
             Self::Occupied(owner) if *owner == target => {
                 *self = Self::Stopping {
@@ -84,28 +97,33 @@ impl KeyState {
                     grace,
                     pending: None,
                 };
-                CancelResult::Accepted
+                (CancelResult::Accepted, None)
             }
-            Self::Stopping { owner, .. } if *owner == target => CancelResult::AlreadyRequested,
-            Self::Stopping { pending, .. } if *pending == Some(target) => {
-                *pending = None;
-                CancelResult::Accepted
+            Self::Stopping { owner, .. } if *owner == target => {
+                (CancelResult::AlreadyRequested, None)
             }
-            _ => CancelResult::Finished,
+            Self::Stopping { pending, .. } if pending.as_ref().is_some_and(|p| p.id == target) => {
+                (CancelResult::Accepted, pending.take())
+            }
+            _ => (CancelResult::Finished, None),
         }
     }
 
-    /// Releases or transfers the key after cleanup. Returns false for a stale exit.
-    #[must_use]
-    pub(crate) fn finish(&mut self, id: SubmissionId) -> bool {
-        *self = match *self {
-            Self::Occupied(owner) if owner == id => Self::Vacant,
-            Self::Stopping { owner, pending, .. } if owner == id => {
-                pending.map_or(Self::Vacant, Self::Occupied)
-            }
-            _ => return false,
+    /// A stale exit leaves the current owner and reservation untouched.
+    pub(crate) fn finish(&mut self, id: SubmissionId) -> Option<Release<P>> {
+        let (reason, next) = match self {
+            Self::Occupied(owner) if *owner == id => (None, None),
+            Self::Stopping {
+                owner,
+                reason,
+                pending,
+                ..
+            } if *owner == id => (Some(*reason), pending.take()),
+            _ => return None,
         };
-        true
+
+        *self = next.as_ref().map_or(Self::Vacant, |p| Self::Occupied(p.id));
+        Some(Release { reason, next })
     }
 }
 
@@ -123,72 +141,76 @@ mod tests {
     const GRACE: Duration = Duration::from_secs(5);
     const ZERO: Duration = Duration::ZERO;
 
+    fn item(id: SubmissionId) -> Reservation<()> {
+        Reservation { id, work: () }
+    }
+
     #[test]
     fn only_the_owner_can_release_an_occupied_key() {
         let mut key = Vacant;
-        assert_eq!(key.replace(A, B, GRACE), Rejected);
-        assert_eq!(key.cancel(A, GRACE), Finished);
-        assert!(!key.finish(A));
+        assert_eq!(key.replace(A, item(B), GRACE), Rejected(item(B)));
+        assert_eq!(key.cancel(A, GRACE), (Finished, None));
+        assert!(key.finish(A).is_none());
 
         assert!(key.submit(A));
         assert!(!key.submit(B));
-        assert!(!key.finish(B));
+        assert!(key.finish(B).is_none());
         assert_eq!(key, Occupied(A));
 
-        assert!(key.finish(A));
+        assert!(key.finish(A).is_some());
         assert_eq!(key, Vacant);
         assert!(key.submit(B));
-        assert!(!key.finish(A));
-        assert_eq!(key.cancel(A, ZERO), Finished);
-        assert_eq!(key.replace(A, C, ZERO), Rejected);
+        assert!(key.finish(A).is_none());
+        assert_eq!(key.cancel(A, ZERO), (Finished, None));
+        assert_eq!(key.replace(A, item(C), ZERO), Rejected(item(C)));
         assert_eq!(key, Occupied(B));
     }
 
     #[test]
     fn a_replacement_cannot_reuse_a_live_id() {
         let mut key = Occupied(A);
-        assert_eq!(key.replace(A, A, GRACE), Rejected);
-        assert_eq!(key.replace(A, B, GRACE), StopOwner);
-        assert_eq!(key.replace(B, B, ZERO), Rejected);
-        assert_eq!(key.replace(B, A, ZERO), Rejected);
-        assert!(key.finish(A));
+        assert_eq!(key.replace(A, item(A), GRACE), Rejected(item(A)));
+        assert_eq!(key.replace(A, item(B), GRACE), StopOwner);
+        assert_eq!(key.replace(B, item(B), ZERO), Rejected(item(B)));
+        assert_eq!(key.replace(B, item(A), ZERO), Rejected(item(A)));
+        assert!(key.finish(A).is_some());
         assert_eq!(key, Occupied(B));
     }
 
     #[test]
     fn only_the_pending_id_can_replace_a_pending_submission() {
         let mut key = Occupied(A);
-        assert_eq!(key.replace(A, B, GRACE), StopOwner);
+        assert_eq!(key.replace(A, item(B), GRACE), StopOwner);
         assert!(!key.submit(C));
-        assert!(!key.finish(B));
-        assert_eq!(key.replace(A, C, ZERO), Rejected);
-        assert_eq!(key.replace(B, C, ZERO), Superseded(B));
-        assert_eq!(key.cancel(B, ZERO), Finished);
-        assert_eq!(key.replace(B, D, ZERO), Rejected);
-        assert_eq!(key.replace(C, D, ZERO), Superseded(C));
+        assert!(key.finish(B).is_none());
+        assert_eq!(key.replace(A, item(C), ZERO), Rejected(item(C)));
+        assert_eq!(key.replace(B, item(C), ZERO), Superseded(item(B)));
+        assert_eq!(key.cancel(B, ZERO), (Finished, None));
+        assert_eq!(key.replace(B, item(D), ZERO), Rejected(item(D)));
+        assert_eq!(key.replace(C, item(D), ZERO), Superseded(item(C)));
         assert_eq!(
             key,
             Stopping {
                 owner: A,
                 reason: StopReason::Replaced,
                 grace: GRACE,
-                pending: Some(D),
+                pending: Some(item(D)),
             }
         );
 
-        assert!(key.finish(A));
+        assert_eq!(key.finish(A).unwrap().next, Some(item(D)));
         assert_eq!(key, Occupied(D));
         assert!(!key.submit(SubmissionId(14)));
-        assert!(!key.finish(A));
+        assert!(key.finish(A).is_none());
         assert_eq!(key, Occupied(D));
     }
 
     #[test]
     fn cancelling_a_replacement_keeps_the_owner_stopping() {
         let mut key = Occupied(A);
-        assert_eq!(key.replace(A, B, GRACE), StopOwner);
-        assert_eq!(key.cancel(B, ZERO), Accepted);
-        assert_eq!(key.cancel(B, ZERO), Finished);
+        assert_eq!(key.replace(A, item(B), GRACE), StopOwner);
+        assert_eq!(key.cancel(B, ZERO), (Accepted, Some(item(B))));
+        assert_eq!(key.cancel(B, ZERO), (Finished, None));
         assert!(!key.submit(C));
         assert_eq!(
             key,
@@ -200,29 +222,31 @@ mod tests {
             }
         );
 
-        assert_eq!(key.replace(A, C, ZERO), Reserved);
-        assert_eq!(key.cancel(C, ZERO), Accepted);
-        assert!(key.finish(A));
+        assert_eq!(key.replace(A, item(C), ZERO), Reserved);
+        assert_eq!(key.cancel(C, ZERO), (Accepted, Some(item(C))));
+        assert!(key.finish(A).is_some());
         assert_eq!(key, Vacant);
     }
 
     #[test]
     fn the_first_stop_survives_later_requests_and_replacements() {
         let mut key = Occupied(A);
-        assert_eq!(key.cancel(A, GRACE), Accepted);
-        assert_eq!(key.replace(A, B, ZERO), Reserved);
-        assert_eq!(key.cancel(A, ZERO), AlreadyRequested);
-        assert_eq!(key.replace(B, C, ZERO), Superseded(B));
+        assert_eq!(key.cancel(A, GRACE), (Accepted, None));
+        assert_eq!(key.replace(A, item(B), ZERO), Reserved);
+        assert_eq!(key.cancel(A, ZERO), (AlreadyRequested, None));
+        assert_eq!(key.replace(B, item(C), ZERO), Superseded(item(B)));
         assert_eq!(
             key,
             Stopping {
                 owner: A,
                 reason: StopReason::Requested,
                 grace: GRACE,
-                pending: Some(C),
+                pending: Some(item(C)),
             }
         );
-        assert!(key.finish(A));
+        let release = key.finish(A).unwrap();
+        assert_eq!(release.reason, Some(StopReason::Requested));
+        assert_eq!(release.next, Some(item(C)));
         assert_eq!(key, Occupied(C));
     }
 
@@ -230,15 +254,15 @@ mod tests {
     fn replacement_targets_the_same_id_on_either_side_of_handoff() {
         for finish_first in [false, true] {
             let mut key = Occupied(A);
-            assert_eq!(key.replace(A, B, GRACE), StopOwner);
+            assert_eq!(key.replace(A, item(B), GRACE), StopOwner);
 
             if finish_first {
-                assert!(key.finish(A));
-                assert_eq!(key.replace(B, C, ZERO), StopOwner);
-                assert!(key.finish(B));
+                assert!(key.finish(A).is_some());
+                assert_eq!(key.replace(B, item(C), ZERO), StopOwner);
+                assert!(key.finish(B).is_some());
             } else {
-                assert_eq!(key.replace(B, C, ZERO), Superseded(B));
-                assert!(key.finish(A));
+                assert_eq!(key.replace(B, item(C), ZERO), Superseded(item(B)));
+                assert!(key.finish(A).is_some());
             }
 
             assert_eq!(key, Occupied(C));

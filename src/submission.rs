@@ -4,7 +4,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use tokio_util::sync::DropGuard;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::stop::Shared;
 use crate::{AttemptError, CancelResult, Control, Key, StopReason, TaskError};
@@ -110,18 +110,26 @@ pub struct Handle<T, E> {
 }
 
 impl<T, E> Handle<T, E> {
+    /// The receiver can be bound to its ID after registration.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Supervisor is not wired up yet")
     )]
     pub(crate) fn channel(
-        id: SubmissionId,
         key: Key,
         shared: Weak<Shared>,
-    ) -> (Publisher<T, E>, Self) {
+    ) -> (Publisher<T, E>, impl FnOnce(SubmissionId) -> Self) {
         let (sender, receiver) = oneshot::channel();
-        let (control, finished) = Control::new(id, key, shared);
-        (Publisher { finished, sender }, Self { control, receiver })
+        let finished = CancellationToken::new();
+        let publisher = Publisher {
+            finished: finished.clone().drop_guard(),
+            sender,
+        };
+        let bind = move |id| Self {
+            control: Control::new(id, key, shared, finished),
+            receiver,
+        };
+        (publisher, bind)
     }
 
     /// Returns the ID of this submission.
@@ -175,6 +183,21 @@ mod tests {
     use CancelResult::{Accepted, AlreadyRequested, Finished};
 
     const SECOND: Duration = Duration::from_secs(1);
+
+    #[tokio::test]
+    async fn completion_can_arrive_before_binding_the_id() {
+        let id = SubmissionId(7);
+        let key = Key::from("worker");
+        let (publisher, bind) = Handle::<u32, ()>::channel(key.clone(), Weak::new());
+        let done = Completion::from_execution(id, key.clone(), 1, None, Some(Ok(42)));
+        publisher.send(done).unwrap();
+
+        let handle = bind(id);
+        assert!(handle.is_finished());
+        assert_eq!(handle.id(), id);
+        assert_eq!(handle.key(), &key);
+        assert_eq!(handle.await.result.unwrap(), 42);
+    }
 
     #[test]
     fn shutdown_keeps_the_value_or_the_original_error() {
@@ -242,7 +265,8 @@ mod tests {
 
         let id = SubmissionId(9);
         let key = Key::from("worker");
-        let (sender, mut handle) = Handle::<Saved, ()>::channel(id, key.clone(), Weak::new());
+        let (sender, bind) = Handle::<Saved, ()>::channel(key.clone(), Weak::new());
+        let mut handle = bind(id);
 
         tokio::select! {
             biased;
@@ -262,8 +286,8 @@ mod tests {
 
     #[tokio::test]
     async fn losing_the_sender_before_admission_reports_interruption() {
-        let (sender, handle) =
-            Handle::<(), ()>::channel(SubmissionId(10), Key::from("worker"), Weak::new());
+        let (sender, bind) = Handle::<(), ()>::channel(Key::from("worker"), Weak::new());
+        let handle = bind(SubmissionId(10));
         let id = handle.id();
         let key = handle.key().clone();
         let control = handle.control();
@@ -282,7 +306,8 @@ mod tests {
     async fn dropping_the_handle_leaves_the_producer_running() {
         let id = SubmissionId(11);
         let key = Key::from("worker");
-        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone(), Weak::new());
+        let (sender, bind) = Handle::<u32, ()>::channel(key.clone(), Weak::new());
+        let handle = bind(id);
 
         let control = handle.control();
         let worker = tokio::spawn(async move {

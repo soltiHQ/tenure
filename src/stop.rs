@@ -10,15 +10,30 @@ use tokio_util::sync::CancellationToken;
 
 use crate::owner::{Exit, Host, drop_safely};
 use crate::policy::{Attempt, Decision, Policy, RetryDelay};
-use crate::registry::{Registry, RegistryError};
+use crate::registry::{Effect, Registry, RegistryError};
 use crate::submission::Publisher;
 use crate::{CancelResult, Completion, Handle, Key, SubmissionId, Task, TaskContext, TaskError};
 
 mod prepared;
-use prepared::Prepared;
+#[cfg(test)]
+mod replace;
+
+use prepared::{Pending, Prepared, Skipped};
+
+type Work = Box<dyn Pending>;
+
+impl Effect<Work> {
+    fn apply(self, why: Skipped) {
+        match self {
+            Self::None => {}
+            Self::Wake(token) => token.cancel(),
+            Self::Removed(old) => old.work.skip(old.id, why),
+        }
+    }
+}
 
 pub(crate) struct Shared {
-    registry: Mutex<Registry>,
+    registry: Mutex<Registry<Work>>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -48,7 +63,7 @@ impl Shared {
     {
         let (id, token) = self.registry.lock().unwrap().submit(key.clone())?;
 
-        let (publisher, handle) = Handle::channel(id, key.clone(), Arc::downgrade(self));
+        let (publisher, bind) = Handle::channel(key.clone(), Arc::downgrade(self));
         let prepared = Prepared {
             key,
             task,
@@ -58,14 +73,54 @@ impl Shared {
             publisher,
         };
         prepared.launch(id, self, token);
-        Ok(handle)
+        Ok(bind(id))
+    }
+
+    pub(crate) fn replace<J, P, B>(
+        self: &Arc<Self>,
+        target: (&Key, SubmissionId),
+        grace: Duration,
+        task: J,
+        policy: P,
+        backoff: B,
+        limit: Option<Duration>,
+    ) -> Result<Handle<J::Output, J::Error>, RegistryError>
+    where
+        J: Task + Send + 'static,
+        J::Future: Send,
+        J::Output: Send,
+        J::Error: Send,
+        P: Policy<J::Output, J::Error> + Send + 'static,
+        B: RetryDelay + Send + 'static,
+    {
+        let (key, target) = target;
+        let (publisher, bind) = Handle::channel(key.clone(), Arc::downgrade(self));
+        let work: Work = Box::new(Prepared {
+            key: key.clone(),
+            task,
+            policy,
+            backoff,
+            limit,
+            publisher,
+        });
+
+        // Release the lock before waking the owner or dropping user data.
+        let result = self
+            .registry
+            .lock()
+            .unwrap()
+            .replace(key, target, work, grace);
+        let (id, effect) = result.map_err(|(error, work)| {
+            drop_safely(work);
+            error
+        })?;
+        effect.apply(Skipped::Superseded);
+        Ok(bind(id))
     }
 
     pub(crate) fn cancel(&self, key: &Key, id: SubmissionId, grace: Duration) -> CancelResult {
-        let (result, wake) = self.registry.lock().unwrap().cancel(key, id, grace);
-        if let Some(token) = wake {
-            token.cancel();
-        }
+        let (result, effect) = self.registry.lock().unwrap().cancel(key, id, grace);
+        effect.apply(Skipped::Cancelled);
         result
     }
 
@@ -105,7 +160,7 @@ impl<T, E> Gate<T, E> {
             .lock()
             .unwrap()
             .finish(&self.key, self.id);
-        let stop_reason = finish.and_then(|f| f.reason);
+        let stop_reason = finish.as_ref().and_then(|f| f.reason);
         let done = match exit {
             Some(Exit::Finished { attempts, result }) => {
                 Completion::from_execution(self.id, self.key, attempts, stop_reason, Some(result))
@@ -123,6 +178,10 @@ impl<T, E> Gate<T, E> {
         };
         if let Err(undelivered) = self.publisher.send(done) {
             drop_safely(undelivered);
+        }
+
+        if let Some((next, token)) = finish.and_then(|f| f.next) {
+            next.work.start(next.id, self.shared, token);
         }
     }
 
@@ -260,14 +319,14 @@ mod tests {
         let handle = shared
             .submit(key.clone(), ok, policy, Backoff::default(), None)
             .unwrap();
-        let (result, wake) = shared
+        let (result, effect) = shared
             .registry
             .lock()
             .unwrap()
             .cancel(&key, handle.id(), SECOND);
         assert_eq!(result, Accepted);
         let done = handle.await;
-        assert!(!wake.unwrap().is_cancelled());
+        assert!(matches!(effect, Effect::Wake(token) if !token.is_cancelled()));
         assert_eq!(done.attempts, 0);
         assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
     }
