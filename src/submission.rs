@@ -1,3 +1,8 @@
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
+use tokio::sync::oneshot;
+
 use crate::{AttemptError, Key, StopReason, TaskError};
 
 /// Identifies one accepted submission within a supervisor.
@@ -38,7 +43,6 @@ pub struct Completion<T, E> {
 }
 
 impl<T, E> Completion<T, E> {
-    #[cfg_attr(not(test), expect(dead_code, reason = "Handle is not wired up yet"))]
     pub(crate) fn from_execution(
         id: SubmissionId,
         key: Key,
@@ -59,6 +63,61 @@ impl<T, E> Completion<T, E> {
             stop_reason,
             result,
         }
+    }
+}
+
+/// The solo receiver of a submission's [`Completion`].
+///
+/// Dropping a handle discards the right to receive the result. The
+/// submission continues under the supervisor's control.
+///
+/// # Examples
+///
+/// ```
+/// use tenure::{Handle, TaskError};
+///
+/// async fn saved<E>(handle: Handle<u64, E>) -> Result<u64, TaskError<E>> {
+///     handle.await.result
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "dropping the handle detaches from the submission"]
+pub struct Handle<T, E> {
+    id: SubmissionId,
+    key: Key,
+    receiver: oneshot::Receiver<Completion<T, E>>,
+}
+
+impl<T, E> Handle<T, E> {
+    /// Once admitted, a submission must publish its completion even on abort.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Supervisor is not wired up yet")
+    )]
+    pub(crate) fn channel(id: SubmissionId, key: Key) -> (oneshot::Sender<Completion<T, E>>, Self) {
+        let (sender, receiver) = oneshot::channel();
+        (sender, Self { id, key, receiver })
+    }
+
+    /// Returns the ID of this submission.
+    pub fn id(&self) -> SubmissionId {
+        self.id
+    }
+
+    /// Returns the key shared by all attempts.
+    pub fn key(&self) -> &Key {
+        &self.key
+    }
+}
+
+impl<T, E> Future for Handle<T, E> {
+    type Output = Completion<T, E>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let received = ready!(Pin::new(&mut self.receiver).poll(cx));
+        Poll::Ready(received.unwrap_or_else(|_| {
+            Completion::from_execution(self.id, self.key.clone(), 0, None, None)
+        }))
     }
 }
 
@@ -125,5 +184,61 @@ mod tests {
         let lost = finish(None);
         assert_eq!(lost.stop_reason, None);
         assert_matches!(lost.result, Err(TaskError::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn losing_a_select_keeps_the_result_available() {
+        #[derive(Debug)]
+        struct Saved(u64);
+
+        let id = SubmissionId(9);
+        let key = Key::from("worker");
+        let (sender, mut handle) = Handle::<Saved, ()>::channel(id, key.clone());
+
+        tokio::select! {
+            biased;
+            _ = &mut handle => panic!("completed before publication"),
+            () = std::future::ready(()) => {}
+        }
+
+        let done =
+            Completion::from_execution(id, key, 2, Some(StopReason::Shutdown), Some(Ok(Saved(42))));
+        sender.send(done).unwrap();
+        let done = handle.await;
+
+        assert_eq!(done.attempts, 2);
+        assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
+        assert_matches!(done.result, Ok(Saved(42)));
+    }
+
+    #[tokio::test]
+    async fn losing_the_sender_before_admission_reports_interruption() {
+        let (sender, handle) = Handle::<(), ()>::channel(SubmissionId(10), Key::from("worker"));
+        let id = handle.id();
+        let key = handle.key().clone();
+        drop(sender);
+
+        let done = handle.await;
+        assert_eq!(done.id, id);
+        assert_eq!(done.key, key);
+        assert_eq!(done.attempts, 0);
+        assert_eq!(done.stop_reason, None);
+        assert_matches!(done.result, Err(TaskError::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_handle_leaves_the_producer_running() {
+        let id = SubmissionId(11);
+        let key = Key::from("worker");
+        let (sender, handle) = Handle::<u32, ()>::channel(id, key.clone());
+
+        let worker = tokio::spawn(async move {
+            let done = Completion::from_execution(id, key, 1, None, Some(Ok(42)));
+            sender.send(done)
+        });
+
+        drop(handle);
+        let undelivered = worker.await.unwrap().unwrap_err();
+        assert_eq!(undelivered.result.unwrap(), 42);
     }
 }

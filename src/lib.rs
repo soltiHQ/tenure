@@ -29,7 +29,7 @@ mod owner;
 mod stop;
 
 mod submission;
-pub use submission::{Completion, SubmissionId};
+pub use submission::{Completion, Handle, SubmissionId};
 
 pub mod policy;
 
