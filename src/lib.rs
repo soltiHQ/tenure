@@ -28,6 +28,9 @@ mod owner;
 )]
 mod stop;
 
+mod submission;
+pub use submission::{Completion, SubmissionId};
+
 pub mod policy;
 
 mod task;

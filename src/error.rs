@@ -79,6 +79,10 @@ pub enum TaskError<E> {
         reason: StopReason,
     },
 
+    /// Execution ended without a result or a recorded stop request.
+    #[error("task execution was interrupted")]
+    Interrupted,
+
     /// A newer replacement displaced this one before it started.
     #[error("superseded by a new replacement")]
     Superseded,
