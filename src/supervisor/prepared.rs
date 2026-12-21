@@ -3,22 +3,18 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{Gate, Shared};
-use crate::owner::{drop_safely, lifecycle};
+use super::{Shared, gate::Gate};
+use crate::owner::lifecycle;
 use crate::policy::{Policy, RetryDelay};
+use crate::registry::Skipped;
 use crate::submission::Publisher;
-use crate::{Completion, Key, StopReason, SubmissionId, Task, TaskError};
-
-/// An accepted submission that ended before acquiring the key.
-pub(super) enum Skipped {
-    Cancelled,
-    Superseded,
-}
+use crate::{Completion, Key, SubmissionId, Task, TaskError};
 
 /// Resolve a reservation after releasing the registry lock.
 pub(super) trait Pending: Send {
     fn start(self: Box<Self>, id: SubmissionId, shared: Arc<Shared>, token: CancellationToken);
     fn skip(self: Box<Self>, id: SubmissionId, why: Skipped);
+    fn reject(self: Box<Self>);
 }
 
 /// Typed inputs and the result sender. The owner is created on launch.
@@ -45,27 +41,23 @@ where
             shared: shared.clone(),
             key: self.key.clone(),
             id,
-            admitted: 0,
+            token: token.clone(),
+            permit: None,
             publisher: self.publisher,
         };
 
         // Arm cleanup before handing the future to the runtime.
+        let watcher = shared.clone();
         let owner = lifecycle::prepare(
             gate,
             self.task,
             self.policy,
             self.backoff,
             self.limit,
+            async move { watcher.expired(&self.key, id, token).await },
             Gate::finish,
         );
-        let watcher = shared.clone();
-        shared.runtime.spawn(async move {
-            tokio::select! {
-                biased;
-                () = watcher.expired(&self.key, id, token) => {}
-                () = owner => {}
-            }
-        });
+        shared.runtime.spawn(owner);
     }
 }
 
@@ -82,16 +74,15 @@ where
         self.launch(id, &shared, token);
     }
 
+    fn reject(self: Box<Self>) {
+        lifecycle::drop_inputs(self.task, self.policy, self.backoff);
+    }
+
     fn skip(self: Box<Self>, id: SubmissionId, why: Skipped) {
-        drop_safely(self.task);
-        drop_safely(self.policy);
-        drop_safely(self.backoff);
+        lifecycle::drop_inputs(self.task, self.policy, self.backoff);
 
         let (stop_reason, error) = match why {
-            Skipped::Cancelled => {
-                let reason = StopReason::Requested;
-                (Some(reason), TaskError::Cancelled { reason })
-            }
+            Skipped::Cancelled(reason) => (Some(reason), TaskError::Cancelled { reason }),
             Skipped::Superseded => (None, TaskError::Superseded),
         };
         let done = Completion {
@@ -101,9 +92,7 @@ where
             stop_reason,
             result: Err(error),
         };
-        if let Err(undelivered) = self.publisher.send(done) {
-            drop_safely(undelivered);
-        }
+        self.publisher.send(done);
     }
 }
 
@@ -116,13 +105,13 @@ mod tests {
 
     use super::*;
     use crate::policy::{Backoff, Restart};
-    use crate::{Handle, TaskContext};
+    use crate::{Handle, StopReason, TaskContext};
 
     #[tokio::test]
     async fn start_uses_the_existing_registration() {
         let shared = Shared::new();
         let key = Key::from("report");
-        let (id, token) = shared.registry.lock().unwrap().submit(key.clone()).unwrap();
+        let (id, token) = shared.registry.lock().unwrap().submit(&key).unwrap();
         let (publisher, bind) = Handle::channel(key.clone(), Arc::downgrade(&shared));
         let handle = bind(id);
         let work: Box<dyn Pending> = Box::new(Prepared {
@@ -143,7 +132,10 @@ mod tests {
 
     #[tokio::test]
     async fn skip_cleans_up_before_publishing_even_if_drop_panics() {
-        for why in [Skipped::Cancelled, Skipped::Superseded] {
+        for why in [
+            Skipped::Cancelled(StopReason::Requested),
+            Skipped::Superseded,
+        ] {
             let id = SubmissionId(7);
             let key = Key::from("report");
             let (publisher, bind) = Handle::channel(key.clone(), Weak::new());
@@ -168,7 +160,7 @@ mod tests {
                 publisher,
             });
 
-            let cancelled = matches!(why, Skipped::Cancelled);
+            let cancelled = matches!(why, Skipped::Cancelled(_));
             work.skip(id, why);
             assert!(cleaned.is_cancelled());
             assert!(handle.is_finished());

@@ -1,6 +1,6 @@
 [package]
 name        = "tenure"
-description = "draft description"
+description = "Keyed async task supervision for Tokio with typed results, retries and atomic replacement"
 
 repository = "https://github.com/soltiHQ/tenure"
 license    = "Apache-2.0"
@@ -30,7 +30,7 @@ tokio      = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = "0.7.20"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util", "rt-multi-thread"] }
 
 [lints.rust]
 missing_debug_implementations = "warn"

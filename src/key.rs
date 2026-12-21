@@ -2,7 +2,7 @@ use std::{borrow::Borrow, sync::Arc};
 
 /// An application-defined name for work managed by a supervisor.
 ///
-/// A supervisor assign at most one owner to each key. Keys compare by exact
+/// A supervisor assigns at most one owner to each key. Keys compare by exact
 /// string contents. Clones share the same storage.
 ///
 /// # Examples
@@ -23,7 +23,7 @@ use std::{borrow::Borrow, sync::Arc};
 pub struct Key(Arc<str>);
 
 impl Key {
-    /// Return the original string.
+    /// Returns the original string.
     pub fn as_str(&self) -> &str {
         &self.0
     }

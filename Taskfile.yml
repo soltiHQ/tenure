@@ -20,44 +20,44 @@ tasks:
     cmds:
       - task: rust:fmt
 
-ci/rust/lint:
-  desc: Run Rust Clippy
-  cmds:
-    - task: rust:lint
-      vars: { LINT_ARGS: '--workspace --all-targets --locked -- -D warnings' }
+  ci/rust/lint:
+    desc: Run Rust Clippy
+    cmds:
+      - task: rust:lint
+        vars: { LINT_ARGS: '--workspace --all-targets --locked -- -D warnings' }
 
-ci/rust/test:
-  desc: Run Rust tests
-  cmds:
-    - task: rust:test
-      vars: { TEST_ARGS: '--workspace --locked' }
+  ci/rust/test:
+    desc: Run Rust tests
+    cmds:
+      - task: rust:test
+        vars: { TEST_ARGS: '--workspace --locked' }
 
-ci/rust/docs:
-  desc: Run Rust docs checks
-  cmds:
-    - task: rust:docs
-      vars: { DOCS_ARGS: '--workspace --no-deps --document-private-items --locked' }
+  ci/rust/docs:
+    desc: Run Rust docs checks
+    cmds:
+      - task: rust:docs
+        vars: { DOCS_ARGS: '--workspace --no-deps --document-private-items --locked' }
 
-ci/rust/audit:
-  desc: Run Rust audit
-  cmds:
-    - task: rust:audit
+  ci/rust/audit:
+    desc: Run Rust audit
+    cmds:
+      - task: rust:audit
 
-ci/markdown/fmt:
-  desc: Check Markdown formatting
-  cmds:
-    - task: markdown:fmt
-      vars:
-        FMT_ARGS: '{{.markdown_paths}}'
+  ci/markdown/fmt:
+    desc: Check Markdown formatting
+    cmds:
+      - task: markdown:fmt
+        vars:
+          FMT_ARGS: '{{.markdown_paths}}'
 
-rust/fmt/fix:
-  desc: Fix format Rust sources
-  cmds:
-    - task: rust:fmt/fix
+  rust/fmt/fix:
+    desc: Fix format Rust sources
+    cmds:
+      - task: rust:fmt/fix
 
-markdown/fix:
-  desc: Fix format Markdown sources
-  cmds:
-    - task: markdown:fmt/fix
-      vars:
-        FMT_ARGS: '{{.markdown_paths}}'
+  markdown/fix:
+    desc: Fix format Markdown sources
+    cmds:
+      - task: markdown:fmt/fix
+        vars:
+          FMT_ARGS: '{{.markdown_paths}}'

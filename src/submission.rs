@@ -6,8 +6,9 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::stop::Shared;
-use crate::{AttemptError, CancelResult, Control, Key, StopReason, TaskError};
+use crate::owner::Exit;
+use crate::supervisor::Shared;
+use crate::{CancelResult, Control, Key, StopReason, TaskError};
 
 /// Identifies one accepted submission within a supervisor.
 ///
@@ -52,12 +53,15 @@ impl<T, E> Completion<T, E> {
         key: Key,
         attempts: u32,
         stop_reason: Option<StopReason>,
-        last: Option<Result<T, AttemptError<E>>>,
+        exit: Exit<T, E>,
     ) -> Self {
-        let result = match (last, stop_reason) {
-            (Some(result), _) => result.map_err(|error| TaskError::Failed { error, attempts }),
-            (None, Some(reason)) => Err(TaskError::Cancelled { reason }),
-            (None, None) => Err(TaskError::Interrupted),
+        let result = match exit {
+            Exit::Finished(result) => result.map_err(|error| TaskError::Failed { error, attempts }),
+            Exit::Panicked(reason) => Err(TaskError::PolicyPanicked { reason }),
+            Exit::Stopped => Err(match stop_reason {
+                Some(reason) => TaskError::Cancelled { reason },
+                None => TaskError::Interrupted,
+            }),
         };
 
         Self {
@@ -78,13 +82,11 @@ pub(crate) struct Publisher<T, E> {
 }
 
 impl<T, E> Publisher<T, E> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Supervisor is not wired up yet")
-    )]
-    pub(crate) fn send(self, done: Completion<T, E>) -> Result<(), Completion<T, E>> {
+    pub(crate) fn send(self, done: Completion<T, E>) {
         drop(self.finished);
-        self.sender.send(done)
+        // There is just one receiver. Isolate delivery here, including the
+        // destructor of an undeliverable result, without wrapping each poll.
+        crate::wake::isolate(|| drop(self.sender.send(done)));
     }
 }
 
@@ -111,10 +113,6 @@ pub struct Handle<T, E> {
 
 impl<T, E> Handle<T, E> {
     /// The receiver can be bound to its ID after registration.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Supervisor is not wired up yet")
-    )]
     pub(crate) fn channel(
         key: Key,
         shared: Weak<Shared>,
@@ -164,7 +162,7 @@ impl<T, E> Future for Handle<T, E> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let received = ready!(Pin::new(&mut self.receiver).poll(cx));
         Poll::Ready(received.unwrap_or_else(|_| {
-            Completion::from_execution(self.id(), self.key().clone(), 0, None, None)
+            Completion::from_execution(self.id(), self.key().clone(), 0, None, Exit::Stopped)
         }))
     }
 }
@@ -178,8 +176,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::TaskContext;
-    use crate::policy::{Backoff, Restart};
+    use crate::{AttemptError, TaskContext};
     use CancelResult::{Accepted, AlreadyRequested, Finished};
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -189,8 +186,8 @@ mod tests {
         let id = SubmissionId(7);
         let key = Key::from("worker");
         let (publisher, bind) = Handle::<u32, ()>::channel(key.clone(), Weak::new());
-        let done = Completion::from_execution(id, key.clone(), 1, None, Some(Ok(42)));
-        publisher.send(done).unwrap();
+        let done = Completion::from_execution(id, key.clone(), 1, None, Exit::Finished(Ok(42)));
+        publisher.send(done);
 
         let handle = bind(id);
         assert!(handle.is_finished());
@@ -212,7 +209,7 @@ mod tests {
                 Key::from("worker"),
                 2,
                 Some(StopReason::Shutdown),
-                Some(result.map_err(AttemptError::from)),
+                Exit::Finished(result.map_err(AttemptError::from)),
             )
         };
 
@@ -241,7 +238,7 @@ mod tests {
                 Key::from("worker"),
                 1,
                 reason,
-                None,
+                Exit::Stopped,
             )
         };
 
@@ -274,9 +271,14 @@ mod tests {
             () = std::future::ready(()) => {}
         }
 
-        let done =
-            Completion::from_execution(id, key, 2, Some(StopReason::Shutdown), Some(Ok(Saved(42))));
-        sender.send(done).unwrap();
+        let done = Completion::from_execution(
+            id,
+            key,
+            2,
+            Some(StopReason::Shutdown),
+            Exit::Finished(Ok(Saved(42))),
+        );
+        sender.send(done);
         let done = handle.await;
 
         assert_eq!(done.attempts, 2);
@@ -306,19 +308,27 @@ mod tests {
     async fn dropping_the_handle_leaves_the_producer_running() {
         let id = SubmissionId(11);
         let key = Key::from("worker");
-        let (sender, bind) = Handle::<u32, ()>::channel(key.clone(), Weak::new());
+        let (sender, bind) = Handle::<_, ()>::channel(key.clone(), Weak::new());
         let handle = bind(id);
-
         let control = handle.control();
+        drop(handle);
+
+        let dropped = CancellationToken::new();
+        let signal = dropped.clone();
         let worker = tokio::spawn(async move {
-            let done = Completion::from_execution(id, key, 1, None, Some(Ok(42)));
-            sender.send(done)
+            let value = std::mem::DropGuard::new(42, move |value| {
+                if value == 42 {
+                    signal.cancel();
+                }
+                panic!("undelivered result");
+            });
+            let done = Completion::from_execution(id, key, 1, None, Exit::Finished(Ok(value)));
+            sender.send(done);
         });
 
-        drop(handle);
         timeout(SECOND, control.wait()).await.unwrap();
-        let undelivered = worker.await.unwrap().unwrap_err();
-        assert_eq!(undelivered.result.unwrap(), 42);
+        worker.await.unwrap();
+        assert!(dropped.is_cancelled());
     }
 
     #[tokio::test(start_paused = true)]
@@ -337,9 +347,7 @@ mod tests {
             }
         };
 
-        let handle = shared
-            .submit(key, task, Restart::never(), Backoff::default(), None)
-            .unwrap();
+        let handle = shared.task(task).submit(key).unwrap();
         let first = handle.control();
         let second = first.clone();
         started.cancelled().await;

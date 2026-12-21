@@ -1,17 +1,22 @@
 use std::assert_matches;
 use std::future::ready;
 use std::mem::DropGuard;
+use std::sync::Arc;
 use std::sync::{Barrier, OnceLock};
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::*;
-use crate::policy::{Backoff, Restart};
-use crate::{AttemptError, Control, StopReason};
+use super::Shared;
+use crate::{
+    AttemptError, CancelResult, Control, Handle, StopReason, SubmitError, TaskContext, TaskError,
+};
 use CancelResult::{Accepted, Finished};
-use RegistryError::{KeyBusy, StaleTarget};
 use StopReason::{Replaced, Requested};
+use SubmitError::{KeyBusy, StaleTarget};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -30,15 +35,7 @@ async fn running(shared: &Arc<Shared>) -> (Handle<u32, ()>, CancellationToken) {
             Ok::<_, ()>(42)
         }
     };
-    let a = shared
-        .submit(
-            Key::from("worker"),
-            task,
-            Restart::never(),
-            Backoff::default(),
-            None,
-        )
-        .unwrap();
+    let a = shared.task(task).submit("worker").unwrap();
     timeout(GRACE, started.cancelled()).await.unwrap();
     (a, release)
 }
@@ -50,15 +47,10 @@ async fn report(_: TaskContext) -> Result<&'static str, u16> {
 fn replace(
     shared: &Arc<Shared>,
     target: &Control,
-) -> Result<Handle<&'static str, u16>, RegistryError> {
-    shared.replace(
-        (target.key(), target.id()),
-        GRACE,
-        report,
-        Restart::never(),
-        Backoff::default(),
-        None,
-    )
+) -> Result<Handle<&'static str, u16>, SubmitError> {
+    shared
+        .task(report)
+        .replace(target.key(), target.id(), GRACE)
 }
 
 #[tokio::test(start_paused = true)]
@@ -69,14 +61,8 @@ async fn only_the_latest_reservation_runs_after_cleanup() {
     let old = a.control();
     let task = move |_: TaskContext| ready(Ok::<_, &'static str>(old.is_finished()));
     let c = shared
-        .replace(
-            (b.key(), b.id()),
-            Duration::ZERO,
-            task,
-            Restart::never(),
-            Backoff::default(),
-            None,
-        )
+        .task(task)
+        .replace(b.key(), b.id(), Duration::ZERO)
         .unwrap();
 
     assert_ne!(a.id(), b.id());
@@ -114,15 +100,7 @@ async fn cancelling_the_reservation_keeps_the_key_busy() {
     assert_matches!(done.result, Err(TaskError::Cancelled { reason: Requested }));
 
     let key = a.key().clone();
-    let submit = || {
-        shared.submit(
-            key.clone(),
-            report,
-            Restart::never(),
-            Backoff::default(),
-            None,
-        )
-    };
+    let submit = || shared.task(report).submit(key.clone());
     assert_matches!(submit(), Err(KeyBusy));
     release.cancel();
     assert_eq!(a.await.stop_reason, Some(Replaced));
@@ -178,14 +156,7 @@ async fn rejected_and_displaced_tasks_drop_after_unlock() {
             let _keep = &guard;
             ready(Ok::<_, ()>(()))
         };
-        let result = shared.replace(
-            (target.key(), target.id()),
-            GRACE,
-            task,
-            Restart::never(),
-            Backoff::default(),
-            None,
-        );
+        let result = shared.task(task).replace(target.key(), target.id(), GRACE);
         (result, dropped)
     };
 
@@ -234,15 +205,7 @@ async fn a_command_can_arrive_after_handoff_before_spawn() {
                 Ok::<_, ()>(value)
             }
         };
-        let a = shared
-            .submit(
-                Key::from("worker"),
-                task,
-                Restart::never(),
-                Backoff::default(),
-                None,
-            )
-            .unwrap();
+        let a = shared.task(task).submit("worker").unwrap();
         timeout(GRACE, started.cancelled()).await.unwrap();
         let b = replace(&shared, &a.control()).unwrap();
         target.set(b.control()).unwrap();

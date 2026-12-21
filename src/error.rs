@@ -5,7 +5,7 @@ use thiserror::Error;
 /// Describes why a single attempt failed.
 ///
 /// The policy decides whether to try again. The application error stays
-/// available by a value even if it doesn't implement [`std::error::Error`].
+/// available by value even if it doesn't implement [`std::error::Error`].
 ///
 /// # Examples
 ///
@@ -35,7 +35,7 @@ pub enum AttemptError<E> {
     },
 
     /// The attempt exceeded its time limit.
-    #[error("attempt time out after {timeout:?}")]
+    #[error("attempt timed out after {timeout:?}")]
     #[non_exhaustive]
     Timeout {
         /// The configured time limit.
@@ -59,7 +59,7 @@ pub enum AttemptError<E> {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TaskError<E> {
-    /// The last attempt failed and no entry followed.
+    /// The last attempt failed and no retry followed.
     #[error("task failed on attempt {attempts}")]
     #[non_exhaustive]
     Failed {
@@ -71,7 +71,7 @@ pub enum TaskError<E> {
         attempts: u32,
     },
 
-    /// The submission was cancelled while running or queued.
+    /// The submission was cancelled while running or waiting.
     #[error("task cancelled: {reason}")]
     #[non_exhaustive]
     Cancelled {
@@ -106,9 +106,6 @@ pub enum StopReason {
     /// A replacement was accepted for the same key.
     Replaced,
 
-    /// The caller removed the key and its queue.
-    Removed,
-
     /// The supervisor began shutting down.
     Shutdown,
 }
@@ -118,7 +115,6 @@ impl fmt::Display for StopReason {
         f.write_str(match self {
             Self::Requested => "cancellation requested",
             Self::Replaced => "replacement accepted",
-            Self::Removed => "key removed",
             Self::Shutdown => "supervisor shutting down",
         })
     }

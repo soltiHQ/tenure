@@ -8,6 +8,14 @@ use crate::{Key, TaskContext};
 ///
 /// # Example
 ///
+/// ```
+/// use tenure::test_util::TestContext;
+/// let mut test = TestContext::new("report");
+/// let ctx = test.next_attempt();
+/// assert_eq!(ctx.attempt(), 1);
+/// test.cancel();
+/// assert!(ctx.is_cancelled());
+/// ```
 #[derive(Debug)]
 pub struct TestContext {
     next: TaskContext,
@@ -25,7 +33,7 @@ impl TestContext {
         }
     }
 
-    /// Returns the next context, counting from one up to `u32::MAX`
+    /// Returns the next context, counting from one up to `u32::MAX`.
     pub fn next_attempt(&mut self) -> TaskContext {
         let ctx = self.next.clone();
         self.next.attempt = ctx.attempt.saturating_add(1);

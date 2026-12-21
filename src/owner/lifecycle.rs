@@ -10,7 +10,14 @@ struct State<H, J: Task, P, B> {
     task: J,
     policy: P,
     backoff: B,
-    exit: Option<Exit<J::Output, J::Error>>,
+    exit: Exit<J::Output, J::Error>,
+}
+
+// Catch each destructor separately so a second panic cannot unwind through the first.
+pub(crate) fn drop_inputs<J, P, B>(task: J, policy: P, backoff: B) {
+    drop_safely(task);
+    drop_safely(policy);
+    drop_safely(backoff);
 }
 
 /// Arms cleanup before the first poll.
@@ -20,34 +27,36 @@ pub(crate) fn prepare<H: Host, J: Task>(
     policy: impl Policy<J::Output, J::Error>,
     backoff: impl RetryDelay,
     limit: Option<Duration>,
-    on_exit: impl FnOnce(H, Option<Exit<J::Output, J::Error>>),
+    expired: impl Future<Output = ()>,
+    on_exit: impl FnOnce(H, Exit<J::Output, J::Error>),
 ) -> impl Future<Output = ()> {
     let state = State {
         host,
         task,
         policy,
         backoff,
-        exit: None,
+        exit: Exit::Stopped,
     };
 
     let mut guard = DropGuard::new(state, move |state| {
-        drop_safely(state.task);
-        drop_safely(state.policy);
-        drop_safely(state.backoff);
+        drop_inputs(state.task, state.policy, state.backoff);
         on_exit(state.host, state.exit);
     });
 
     async move {
         let state = &mut *guard;
-        let exit = run(
+        let owner = run(
             &mut state.host,
             &mut state.task,
             &mut state.policy,
             &mut state.backoff,
             limit,
-        )
-        .await;
-        state.exit = Some(exit);
+        );
+        tokio::select! {
+            biased;
+            () = expired => {}
+            exit = owner => state.exit = exit,
+        }
     }
 }
 
@@ -66,7 +75,7 @@ mod tests {
     use crate::test_util::TestContext;
 
     impl Host for TestContext {
-        async fn begin_attempt(&mut self, _: u32) -> Option<TaskContext> {
+        async fn begin_attempt(&mut self) -> Option<TaskContext> {
             Some(self.next_attempt())
         }
 
@@ -74,7 +83,7 @@ mod tests {
             Continue(())
         }
 
-        fn waiting(&mut self, _: Decision, _: Duration) -> ControlFlow<()> {
+        fn waiting(&mut self, _: Duration) -> ControlFlow<()> {
             Continue(())
         }
     }
@@ -115,11 +124,11 @@ mod tests {
         };
 
         let host = TestContext::new("report");
-        prepare(host, task, policy, backoff, None, |_, exit| {
+        prepare(host, task, policy, backoff, None, pending(), |_, exit| {
             log.push("exit");
             assert_matches!(
                 exit,
-                Some(Exit::Finished { attempts: 1, result: Ok(value) }) if value == "done"
+                Exit::Finished(Ok(value)) if value == "done"
             );
         })
         .await;
@@ -129,7 +138,11 @@ mod tests {
         );
     }
 
-    fn worker(log: Log, started: CancellationToken) -> impl Future<Output = ()> {
+    fn worker(
+        log: Log,
+        started: CancellationToken,
+        expired: impl Future<Output = ()>,
+    ) -> impl Future<Output = ()> {
         let resource = log.clone().on_drop("task", false);
         let events = log.clone();
         let task = move |_: TaskContext| {
@@ -149,18 +162,37 @@ mod tests {
             Restart::never(),
             Backoff::default(),
             None,
+            expired,
             move |_, exit| {
-                assert!(exit.is_none());
+                assert_matches!(exit, Exit::Stopped);
                 log.push("release");
             },
         )
+    }
+
+    #[tokio::test]
+    async fn expired_grace_wins_before_the_first_attempt() {
+        let log = Log::default();
+        let started = CancellationToken::new();
+        worker(log.clone(), started.clone(), ready(())).await;
+        assert!(!started.is_cancelled());
+        assert_eq!(*log.0.lock().unwrap(), ["task", "release"]);
+    }
+
+    #[tokio::test]
+    async fn grace_expiry_drops_the_live_attempt_before_releasing_the_key() {
+        let log = Log::default();
+        let started = CancellationToken::new();
+        worker(log.clone(), started.clone(), tokio::task::yield_now()).await;
+        assert!(started.is_cancelled());
+        assert_eq!(*log.0.lock().unwrap(), ["attempt", "task", "release"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn abort_before_first_poll_still_reports_exit() {
         let log = Log::default();
         let started = CancellationToken::new();
-        let handle = tokio::spawn(worker(log.clone(), started.clone()));
+        let handle = tokio::spawn(worker(log.clone(), started.clone(), pending()));
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         assert!(!started.is_cancelled());
@@ -171,7 +203,7 @@ mod tests {
     async fn abort_reports_exit_only_after_cleanup() {
         let log = Log::default();
         let started = CancellationToken::new();
-        let handle = tokio::spawn(worker(log.clone(), started.clone()));
+        let handle = tokio::spawn(worker(log.clone(), started.clone(), pending()));
         started.cancelled().await;
 
         handle.abort();
@@ -187,7 +219,7 @@ mod tests {
             .unwrap();
         let log = Log::default();
         let started = CancellationToken::new();
-        let _handle = rt.spawn(worker(log.clone(), started.clone()));
+        let _handle = rt.spawn(worker(log.clone(), started.clone(), pending()));
         rt.block_on(started.cancelled());
         drop(rt);
         assert_eq!(*log.0.lock().unwrap(), ["attempt", "task", "release"]);

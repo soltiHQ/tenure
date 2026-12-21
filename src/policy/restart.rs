@@ -14,7 +14,7 @@ enum Mode {
 
 /// A built-in policy that runs once by default.
 ///
-/// With retries enabled, application errors, timeouts and panicks all count
+/// With retries enabled, application errors, timeouts and panics all count
 /// toward the retry limit. A successful attempt resets the failure streak.
 ///
 /// # Examples
@@ -47,7 +47,7 @@ impl Restart {
         Self::default()
     }
 
-    /// Retries failure without a limit and finish in success.
+    /// Retries failures until success, subject to any configured retry limit.
     pub fn on_failure() -> Self {
         Self {
             mode: Mode::OnFailure,
@@ -56,6 +56,8 @@ impl Restart {
     }
 
     /// Waits for `interval` after success and retries failures with backoff.
+    /// After a fast success the delay is at least the remainder of the
+    /// first millisecond since the attempt started.
     pub fn always(interval: Duration) -> Self {
         Self {
             mode: Mode::Always(interval),
@@ -70,6 +72,7 @@ impl Restart {
     }
 
     /// Restricts retries of application errors to those accepted by `filter`.
+    /// Timeouts and panics still follow the restart mode and retry limit.
     pub fn retry_if<T, E>(mut self, mut filter: impl FnMut(&E) -> bool) -> impl Policy<T, E> {
         move |attempt: &Attempt<'_, T, E>| match (self.decide(attempt), attempt.result) {
             (Decision::Retry, Err(AttemptError::Task { error, .. })) if !filter(error) => {

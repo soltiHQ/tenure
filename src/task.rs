@@ -6,7 +6,7 @@ use crate::TaskContext;
 /// `FnMut(TaskContext) -> Fut` implement this trait automatically
 /// when `Fut` resolves to a `Result`.
 ///
-/// Calling [`run`](Self::run) doesn't spawn a Tokio task of retry a failure.
+/// Calling [`run`](Self::run) doesn't spawn a Tokio task or retry a failure.
 ///
 /// # Examples
 ///
@@ -25,7 +25,7 @@ use crate::TaskContext;
 /// # }
 /// ```
 pub trait Task {
-    /// The value returned by a sucessful attempt.
+    /// The value returned by a successful attempt.
     type Output;
 
     /// The application error returned by a failed attempt.

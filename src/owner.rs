@@ -7,35 +7,27 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
 use crate::attempt;
-use crate::policy::{Attempt, Decision, Policy, RetryDelay};
+use crate::policy::{Attempt, Policy, RetryDelay};
 use crate::{AttemptError, Task, TaskContext};
 
 pub(crate) mod lifecycle;
 
-/// Connects one submission to ther supervisor.
+/// Connects one submission to the supervisor.
 pub(crate) trait Host {
     /// Returns a context only after the attempt has been admitted.
-    async fn begin_attempt(&mut self, number: u32) -> Option<TaskContext>;
+    async fn begin_attempt(&mut self) -> Option<TaskContext>;
 
     /// Records the attempt and releases its slot before policy evaluation.
     fn finish_attempt<T, E>(&mut self, attempt: &Attempt<'_, T, E>) -> ControlFlow<()>;
 
     /// Commits the wait unless a stop has already won.
-    fn waiting(&mut self, decision: Decision, delay: Duration) -> ControlFlow<()>;
+    fn waiting(&mut self, delay: Duration) -> ControlFlow<()>;
 }
 
 #[derive(Debug)]
 pub(crate) enum Exit<T, E> {
-    Finished {
-        attempts: u32,
-        result: Result<T, AttemptError<E>>,
-    },
-
-    Panicked {
-        attempts: u32,
-        reason: String,
-    },
-
+    Finished(Result<T, AttemptError<E>>),
+    Panicked(String),
     Stopped,
 }
 
@@ -46,48 +38,32 @@ pub(crate) async fn run<J: Task>(
     backoff: &mut impl RetryDelay,
     limit: Option<Duration>,
 ) -> Exit<J::Output, J::Error> {
-    let mut attempts = 0_u32;
     let mut failures = 0_u32;
 
     loop {
-        let number = attempts.saturating_add(1);
-        let Some(ctx) = host.begin_attempt(number).await else {
+        let Some(ctx) = host.begin_attempt().await else {
             return Exit::Stopped;
         };
-        attempts = number;
 
         let started = Instant::now();
         let result = attempt::execute(task, ctx.clone(), limit).await;
         let result = DropGuard::new(result, drop_safely);
 
         let next = {
-            let info = Attempt::new(number, failures, started.elapsed(), &result);
+            let info = Attempt::new(ctx.attempt(), failures, started.elapsed(), &result);
             if host.finish_attempt(&info).is_break() {
                 Ok(None)
             } else {
                 catch_unwind(AssertUnwindSafe(|| {
-                    let decision = policy.decide(&info);
-                    decision
-                        .delay(&info, backoff)
-                        .map(|delay| (decision, delay))
+                    policy.decide(&info).delay(&info, backoff)
                 }))
             }
         };
 
         let delay = match next {
-            Ok(Some((decision, delay))) if host.waiting(decision, delay).is_continue() => delay,
-            Ok(_) => {
-                return Exit::Finished {
-                    attempts,
-                    result: DropGuard::dismiss(result),
-                };
-            }
-            Err(payload) => {
-                return Exit::Panicked {
-                    attempts,
-                    reason: attempt::panic_reason(payload),
-                };
-            }
+            Ok(Some(delay)) if host.waiting(delay).is_continue() => delay,
+            Ok(_) => return Exit::Finished(DropGuard::dismiss(result)),
+            Err(payload) => return Exit::Panicked(attempt::panic_reason(payload)),
         };
 
         failures = if result.is_err() {
@@ -103,7 +79,7 @@ pub(crate) async fn run<J: Task>(
     }
 }
 
-pub(crate) fn drop_safely<T>(value: T) {
+fn drop_safely<T>(value: T) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
         attempt::discard(payload);
     }
@@ -122,7 +98,7 @@ async fn wait(ctx: &TaskContext, delay: Duration) -> bool {
 
     tokio::select! {
         biased;
-        () = ctx.cancelled() => false,
+        () = ctx.token.cancelled() => false,
         () = timer => true,
     }
 }
@@ -134,7 +110,7 @@ mod tests {
     use std::ops::ControlFlow::{Break, Continue};
 
     use super::*;
-    use crate::policy::{Backoff, Restart};
+    use crate::policy::{Backoff, Decision, Restart};
     use crate::test_util::TestContext;
 
     #[derive(Clone, Copy)]
@@ -162,9 +138,8 @@ mod tests {
     }
 
     impl Host for FakeHost {
-        async fn begin_attempt(&mut self, number: u32) -> Option<TaskContext> {
+        async fn begin_attempt(&mut self) -> Option<TaskContext> {
             let ctx = self.test.next_attempt();
-            assert_eq!(ctx.attempt(), number);
             (!ctx.is_cancelled()).then_some(ctx)
         }
 
@@ -177,7 +152,7 @@ mod tests {
             Continue(())
         }
 
-        fn waiting(&mut self, _: Decision, delay: Duration) -> ControlFlow<()> {
+        fn waiting(&mut self, delay: Duration) -> ControlFlow<()> {
             if matches!(self.stop_at, Some(StopAt::Wait)) {
                 return Break(());
             }
@@ -200,10 +175,7 @@ mod tests {
 
         assert_matches!(
             exit,
-            Exit::Finished {
-                attempts: 6,
-                result: Err(AttemptError::Task { error: 5, .. }),
-            }
+            Exit::Finished(Err(AttemptError::Task { error: 5, .. }))
         );
         assert_eq!(
             host.completed,
@@ -244,10 +216,7 @@ mod tests {
             let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
             assert_matches!(
                 exit,
-                Exit::Finished {
-                    attempts: 1,
-                    result: Err(AttemptError::Task { error: 42, .. }),
-                }
+                Exit::Finished(Err(AttemptError::Task { error: 42, .. }))
             );
             assert_eq!(called, matches!(stop, StopAt::Wait));
             assert!(host.waits.is_empty());
@@ -285,11 +254,15 @@ mod tests {
         let mut task = |_: TaskContext| ready(Err::<(), _>(()));
         let mut policy = Restart::on_failure().max_retries(1);
         let mut backoff = Backoff::constant(Duration::ZERO);
-        let mut owner = std::pin::pin!(run(&mut host, &mut task, &mut policy, &mut backoff, None));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut owner =
+                std::pin::pin!(run(&mut host, &mut task, &mut policy, &mut backoff, None));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
 
-        assert!(owner.as_mut().poll(&mut cx).is_pending());
-        assert_matches!(owner.await, Exit::Finished { attempts: 2, .. });
+            assert!(owner.as_mut().poll(&mut cx).is_pending());
+            assert_matches!(owner.await, Exit::Finished(Err(_)));
+        }
+        assert_eq!(host.completed, [(1, 0), (2, 1)]);
     }
 
     #[tokio::test]
@@ -306,7 +279,7 @@ mod tests {
             let mut backoff = |_: u32| -> Duration { panic!("backoff") };
 
             let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
-            assert_matches!(exit, Exit::Panicked { attempts: 1, reason } if reason == source);
+            assert_matches!(exit, Exit::Panicked(reason) if reason == source);
             assert!(host.waits.is_empty());
         }
     }
@@ -330,13 +303,7 @@ mod tests {
         let start = Instant::now();
 
         let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
-        assert!(matches!(
-            exit,
-            Exit::Finished {
-                attempts: 2,
-                result: Ok(())
-            }
-        ));
+        assert!(matches!(exit, Exit::Finished(Ok(()))));
         assert_eq!(dropped_at.get(), Some(start));
     }
 }

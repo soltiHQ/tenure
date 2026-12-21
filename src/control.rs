@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::stop::Shared;
+use crate::supervisor::Shared;
 use crate::{Key, SubmissionId};
 
 /// What happened to a cancellation request.
@@ -16,7 +16,8 @@ pub enum CancelResult {
     Accepted,
     /// An earlier request already set the reason and grace period.
     AlreadyRequested,
-    /// The submission has already finished.
+    /// No active owner or reservation matches this key and ID.
+    /// Cleanup may still be running. Use [`Control::wait`] to await completion.
     Finished,
 }
 
@@ -91,7 +92,7 @@ impl Control {
     ///
     /// Multiple callers can wait concurrently or after completion.
     pub async fn wait(&self) {
-        self.finished.cancelled().await;
+        crate::wake::wait(self.finished.cancelled()).await;
     }
 }
 

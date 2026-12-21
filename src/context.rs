@@ -4,7 +4,13 @@ use crate::Key;
 
 /// Identifies one attempt and lets the task observe cancellation.
 ///
-/// Clones keep the same attempt number and share the cancellation signal.
+/// Each context and its clones keep the original attempt number. All attempts
+/// of a submission share a stop signal. A cancellation request, replacement
+/// or supervisor shutdown can trigger it while the submission owns its key.
+///
+/// Success, failure and attempt timeout leave the signal unchanged. A context
+/// saved across retries can observe a later stop of the same submission.
+/// Reusing the key for another submission gives it a separate signal.
 ///
 /// # Examples
 ///
@@ -35,14 +41,18 @@ impl TaskContext {
         self.attempt
     }
 
-    /// Returns whether cancellation has been requested.
+    /// Returns whether this submission's stop signal has fired.
     pub fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
     }
 
-    /// Waits for cancellation, returning immediately if already requested.
+    /// Waits for the submission's stop signal, returning immediately if already set.
+    ///
+    /// If the submission finishes without a stop request, this wait can stay
+    /// pending forever. Use [`Control::wait`](crate::Control::wait) or the
+    /// [`Handle`](crate::Handle) to wait for completion.
     pub async fn cancelled(&self) {
-        self.token.cancelled().await;
+        crate::wake::wait(self.token.cancelled()).await;
     }
 
     /// Waits for `future` to complete or for cancellation to be requested.

@@ -41,7 +41,7 @@ impl<'a, T, E> Attempt<'a, T, E> {
     }
 }
 
-/// Specifies what to do with current result.
+/// Specifies what to do with the current result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use]
@@ -49,7 +49,7 @@ pub enum Decision {
     /// Finish with the current result.
     Finish,
 
-    /// Try again using the configured backouff.
+    /// Try again using the configured backoff.
     Retry,
 
     /// Start another attempt after the specified delay.

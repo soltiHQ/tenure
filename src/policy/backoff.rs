@@ -38,7 +38,7 @@ pub enum Jitter {
     #[default]
     None,
 
-    /// Same from the floor up to the base delay.
+    /// Sample from the floor up to the base delay.
     Full,
 
     /// Sample from at least half the base delay up to the base delay.
@@ -109,7 +109,7 @@ impl Backoff {
     ///
     /// # Errors
     ///
-    /// Returns [`BackoffError`] if `first` exceed `max`.
+    /// Returns [`BackoffError`] if `first` exceeds `max`.
     pub fn exponential(first: Duration, max: Duration) -> Result<Self, BackoffError> {
         if first > max {
             return Err(BackoffError { first, max });
