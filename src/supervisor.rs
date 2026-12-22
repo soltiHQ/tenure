@@ -20,6 +20,7 @@ use crate::{CancelResult, Handle, Key, SubmissionId, Task};
 
 /// Per-supervisor resource limits. Both execution limits are opt-in.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// Maximum number of occupied keys. Replacements share the owner's key.
     pub max_keys: Option<usize>,
@@ -31,6 +32,26 @@ pub struct Config {
     pub max_concurrent_attempts: Option<usize>,
     /// Number of recent revisions available to a lagging observer. Defaults to 1024.
     pub event_capacity: usize,
+}
+
+impl Config {
+    /// Sets the maximum number of occupied keys.
+    pub fn with_max_keys(mut self, max: usize) -> Self {
+        self.max_keys = Some(max);
+        self
+    }
+
+    /// Sets the maximum number of simultaneous attempts.
+    pub fn with_max_concurrent_attempts(mut self, max: usize) -> Self {
+        self.max_concurrent_attempts = Some(max);
+        self
+    }
+
+    /// Sets the number of recent revisions in the observation journal.
+    pub fn with_event_capacity(mut self, capacity: usize) -> Self {
+        self.event_capacity = capacity;
+        self
+    }
 }
 
 impl Default for Config {
@@ -87,7 +108,7 @@ struct Lease(Arc<Shared>);
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.close(Duration::ZERO);
+        self.0.close(Duration::ZERO, false);
     }
 }
 
@@ -172,7 +193,7 @@ impl Supervisor {
     /// Atomically reserves the next owner and requests a stop of the current one.
     ///
     /// Target the reservation if one exists, otherwise target the owner.
-    /// Use IDs from this supervisor only. The first stop retains its reason and grace.
+    /// Use IDs from this supervisor only. Later requests may shorten grace without changing the first stop reason.
     /// The returned handle may still be waiting for the previous owner to exit.
     ///
     /// # Errors
@@ -211,6 +232,31 @@ impl Supervisor {
         self.shared().snapshot()
     }
 
+    /// Looks up the owner and any waiting replacement for a key.
+    pub fn lookup(&self, key: &Key) -> Option<crate::observe::KeySnapshot> {
+        self.shared().lookup(key)
+    }
+
+    /// Atomically replaces the current target (reservation first, otherwise owner).
+    ///
+    /// # Errors
+    /// Returns the same admission errors as [`Self::replace`], including
+    /// [`SubmitError::StaleTarget`] when the key is absent.
+    pub fn replace_current<J>(
+        &self,
+        key: &Key,
+        task: J,
+        grace: Duration,
+    ) -> Result<Handle<J::Output, J::Error>, SubmitError>
+    where
+        J: Task + Send + 'static,
+        J::Future: Send,
+        J::Output: Send,
+        J::Error: Send,
+    {
+        self.task(task).replace_current(key, grace)
+    }
+
     /// Returns a snapshot and a cursor immediately after its revision.
     /// A slow reader can detect overwrites and request a new snapshot.
     pub fn subscribe(&self) -> (Snapshot, Events) {
@@ -220,12 +266,12 @@ impl Supervisor {
     /// Closes admission on first poll and waits for all accepted completions.
     ///
     /// Cancels reservations immediately and requests a stop of every active owner.
-    /// Existing stop requests keep their original grace. Dropping this future
+    /// An existing deadline can only be shortened. Dropping this future
     /// after it starts leaves shutdown in progress. Repeated calls join the drain.
     /// Synchronous user code can delay completion indefinitely. Await this from
     /// outside the supervised tasks so the caller never waits for itself.
     pub async fn shutdown(&self, grace: Duration) {
-        self.shared().close(grace);
+        self.shared().close(grace, true);
         self.shared().drained().await;
     }
 }
@@ -240,6 +286,7 @@ pub struct TaskBuilder<'a, J, P = Restart, B = Backoff> {
     policy: P,
     backoff: B,
     limit: Option<Duration>,
+    reset_after: Option<Duration>,
 }
 
 impl<'a, J: Task, P, B> TaskBuilder<'a, J, P, B> {
@@ -251,6 +298,7 @@ impl<'a, J: Task, P, B> TaskBuilder<'a, J, P, B> {
             policy,
             backoff: self.backoff,
             limit: self.limit,
+            reset_after: self.reset_after,
         }
     }
 
@@ -262,7 +310,15 @@ impl<'a, J: Task, P, B> TaskBuilder<'a, J, P, B> {
             policy: self.policy,
             backoff,
             limit: self.limit,
+            reset_after: self.reset_after,
         }
+    }
+
+    /// Resets the failure streak used by policy and backoff after an attempt
+    /// runs for at least this duration. By default, stable runs do not reset it.
+    pub fn reset_after(mut self, duration: Duration) -> Self {
+        self.reset_after = Some(duration);
+        self
     }
 
     /// Sets a timeout per attempt. Zero permits one poll.
@@ -288,6 +344,7 @@ where
             policy: self.policy,
             backoff: self.backoff,
             limit: self.limit,
+            reset_after: self.reset_after,
             publisher,
         }
     }
@@ -324,6 +381,27 @@ where
         self,
         key: &Key,
         target: SubmissionId,
+        grace: Duration,
+    ) -> Result<Handle<J::Output, J::Error>, SubmitError> {
+        self.replace_impl(key, Some(target), grace)
+    }
+
+    /// Atomically replaces the current reservation or owner for the key.
+    ///
+    /// # Errors
+    /// See [`Supervisor::replace_current`].
+    pub fn replace_current(
+        self,
+        key: &Key,
+        grace: Duration,
+    ) -> Result<Handle<J::Output, J::Error>, SubmitError> {
+        self.replace_impl(key, None, grace)
+    }
+
+    fn replace_impl(
+        self,
+        key: &Key,
+        target: Option<SubmissionId>,
         grace: Duration,
     ) -> Result<Handle<J::Output, J::Error>, SubmitError> {
         let shared = self.shared;

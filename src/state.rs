@@ -139,10 +139,10 @@ mod tests {
     use KeyState::{Occupied, Stopping, Vacant};
     use Replacement::{Rejected, Reserved, StopOwner, Superseded};
 
-    const A: SubmissionId = SubmissionId(10);
-    const B: SubmissionId = SubmissionId(11);
-    const C: SubmissionId = SubmissionId(12);
-    const D: SubmissionId = SubmissionId(13);
+    const A: SubmissionId = SubmissionId(10, 0);
+    const B: SubmissionId = SubmissionId(11, 0);
+    const C: SubmissionId = SubmissionId(12, 0);
+    const D: SubmissionId = SubmissionId(13, 0);
 
     fn item(id: SubmissionId) -> Reservation<()> {
         Reservation { id, work: () }
@@ -202,7 +202,7 @@ mod tests {
 
         assert_eq!(key.finish(A).unwrap().next, Some(item(D)));
         assert_eq!(key, Occupied(D));
-        assert!(!key.submit(SubmissionId(14)));
+        assert!(!key.submit(SubmissionId(14, 0)));
         assert!(key.finish(A).is_none());
         assert_eq!(key, Occupied(D));
     }

@@ -1,12 +1,12 @@
-use std::future::{pending, poll_fn};
+use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use crate::context::StopSignal;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Instant, sleep_until};
-use tokio_util::sync::CancellationToken;
 
 use super::{TaskBuilder, prepared::Pending};
 use crate::observe::{Event, Events, RecvError, Revision, Snapshot};
@@ -17,14 +17,17 @@ use crate::{CancelResult, Config, Key, SubmissionId, SubmitError, Task};
 type Work = Box<dyn Pending>;
 
 impl Effect<Work> {
-    fn apply(self, shared: &Shared) {
+    fn publish(&self) {
         match self {
-            Self::None => {}
-            Self::Wake(token) => token.cancel(),
-            Self::Removed(old, why) => {
-                old.work.skip(old.id, why);
-                shared.published();
-            }
+            Self::Wake(token) | Self::Removed(_, _, Some(token)) => token.publish(),
+            _ => {}
+        }
+    }
+
+    fn dispose(self, shared: &Shared) {
+        if let Self::Removed(old, why, _) = self {
+            old.work.skip(old.id, why);
+            shared.published();
         }
     }
 }
@@ -62,17 +65,38 @@ impl Shared {
     }
 
     pub(super) fn update<T>(&self, change: impl FnOnce(&mut Registry<Work>) -> T) -> T {
-        let (result, notify) = {
+        self.update_signalled(change, |_| {})
+    }
+
+    fn update_signalled<T>(
+        &self,
+        change: impl FnOnce(&mut Registry<Work>) -> T,
+        signal: impl FnOnce(&T),
+    ) -> T {
+        let (result, notify, deadlines) = {
             let mut registry = self.registry.lock().unwrap();
             let result = change(&mut registry);
             let notify = registry.journal.commit();
-            (result, notify)
+            (result, notify, registry.deadline_wakes.take())
         };
+        // Flags were set under the lock. Deliver wakes before exposing the
+        // committed operation to potentially reentrant observer callbacks.
+        signal(&result);
+        if let Some((first, rest)) = deadlines {
+            first.notify_one();
+            for wake in rest {
+                wake.notify_one();
+            }
+        }
         // LOCK: waking a subscriber can synchronously reenter the supervisor.
         if notify {
             self.changed.notify_waiters();
         }
         result
+    }
+
+    pub(crate) fn lookup(&self, key: &Key) -> Option<crate::observe::KeySnapshot> {
+        self.registry.lock().unwrap().lookup(key)
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -111,18 +135,13 @@ impl Shared {
         }
     }
 
-    pub(crate) fn close(&self, grace: Duration) {
-        let effects = self.update(|registry| registry.close(grace));
-        // Send every stop before running any pending task's destructor.
-        for effect in &effects {
-            if let Effect::Wake(token) = effect {
-                token.cancel();
-            }
-        }
+    pub(crate) fn close(&self, grace: Duration, tighten: bool) {
+        let effects = self.update_signalled(
+            |registry| registry.close(grace, tighten),
+            |effects| effects.iter().for_each(Effect::publish),
+        );
         for effect in effects {
-            if let Effect::Removed(..) = effect {
-                effect.apply(self);
-            }
+            effect.dispose(self);
         }
     }
 
@@ -143,57 +162,86 @@ impl Shared {
             policy: Restart::never(),
             backoff: Backoff::default(),
             limit: None,
+            reset_after: None,
         }
     }
 
     pub(super) fn replace(
         &self,
         key: &Key,
-        target: SubmissionId,
+        target: Option<SubmissionId>,
         work: Work,
         grace: Duration,
     ) -> Result<SubmissionId, SubmitError> {
         // Release the lock before waking the owner or dropping user data.
-        let result = self.update(|registry| registry.replace(key, target, work, grace));
+        let result = self.update_signalled(
+            |registry| registry.replace(key, target, work, grace),
+            |result| {
+                if let Ok((_, effect)) = result {
+                    effect.publish();
+                }
+            },
+        );
         let (id, effect) = result.map_err(|(error, work)| {
             work.reject();
             error
         })?;
-        effect.apply(self);
+        effect.dispose(self);
         Ok(id)
     }
 
     pub(crate) fn cancel(&self, key: &Key, id: SubmissionId, grace: Duration) -> CancelResult {
-        let (result, effect) = self.update(|registry| registry.cancel(key, id, grace));
-        effect.apply(self);
+        let (result, effect) = self.update_signalled(
+            |registry| registry.cancel(key, id, grace),
+            |(_, effect)| effect.publish(),
+        );
+        effect.dispose(self);
         result
     }
 
-    pub(super) async fn expired(&self, key: &Key, id: SubmissionId, token: CancellationToken) {
+    pub(super) async fn expired(&self, key: &Key, id: SubmissionId, token: StopSignal) {
         token.cancelled().await;
-        let deadline = self.registry.lock().unwrap().deadline(key, id);
-        let Some(at) = deadline else {
-            return pending().await;
+        let Some(wake) = self.registry.lock().unwrap().deadline_waiter(key, id) else {
+            return;
         };
+        Box::pin(self.wait_deadline(key, id, wake)).await;
+    }
 
-        // Another wakeup may reach us before the timer fires.
-        let mut timer = pin!(async { sleep_until(at).await });
+    async fn wait_deadline(&self, key: &Key, id: SubmissionId, wake: Arc<Notify>) {
+        let mut changed = pin!(wake.notified());
+        let mut timer = pin!(sleep_until(Instant::now()));
         poll_fn(|cx| {
-            if Instant::now() >= at {
-                Poll::Ready(())
-            } else {
-                timer.as_mut().poll(cx)
+            loop {
+                // An unrelated owner/user wake may reach us before the
+                // committed deadline change has been dispatched.
+                let deadline = self.registry.lock().unwrap().deadline(key, id);
+                if let Some(at) = deadline {
+                    if Instant::now() >= at {
+                        return Poll::Ready(());
+                    }
+                    if timer.deadline() != at {
+                        timer.as_mut().reset(at);
+                    }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                }
+                if changed.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                changed.set(wake.notified());
             }
         })
-        .await
+        .await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::future::ready;
+    use std::future::{pending, ready};
     use tokio::time::{advance, timeout};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::policy::{Attempt, Decision};
@@ -291,7 +339,9 @@ mod tests {
             .cancel(&key, handle.id(), SECOND);
         assert_eq!(result, Accepted);
         let done = handle.await;
-        assert!(matches!(effect, Effect::Wake(token) if !token.is_cancelled()));
+        assert!(
+            matches!(effect, Effect::Wake(token) if token.is_cancelled() && !token.is_published())
+        );
         assert_eq!(done.attempts, 0);
         assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
     }

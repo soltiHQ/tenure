@@ -60,10 +60,7 @@ async fn only_the_latest_reservation_runs_after_cleanup() {
     let b = replace(&shared, &a.control()).unwrap();
     let old = a.control();
     let task = move |_: TaskContext| ready(Ok::<_, &'static str>(old.is_finished()));
-    let c = shared
-        .task(task)
-        .replace(b.key(), b.id(), Duration::ZERO)
-        .unwrap();
+    let c = shared.task(task).replace(b.key(), b.id(), GRACE).unwrap();
 
     assert_ne!(a.id(), b.id());
     assert_ne!(b.id(), c.id());

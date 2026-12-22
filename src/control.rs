@@ -14,7 +14,7 @@ use crate::{Key, SubmissionId};
 pub enum CancelResult {
     /// This request initiated the stop. Cleanup may still be running.
     Accepted,
-    /// An earlier request already set the reason and grace period.
+    /// An earlier request set the reason; this call may shorten its grace.
     AlreadyRequested,
     /// No active owner or reservation matches this key and ID.
     /// Cleanup may still be running. Use [`Control::wait`] to await completion.
@@ -72,7 +72,8 @@ impl Control {
 
     /// Requests a stop with the given grace period.
     ///
-    /// The first accepted request wins. Use [`wait`](Self::wait) to observe completion.
+    /// The first stop reason wins; a later request may shorten the deadline.
+    /// Use [`wait`](Self::wait) to observe completion.
     pub fn cancel(&self, grace: Duration) -> CancelResult {
         if self.is_finished() {
             return CancelResult::Finished;

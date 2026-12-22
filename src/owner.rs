@@ -36,7 +36,7 @@ pub(crate) async fn run<J: Task>(
     task: &mut J,
     policy: &mut impl Policy<J::Output, J::Error>,
     backoff: &mut impl RetryDelay,
-    limit: Option<Duration>,
+    (limit, reset_after): (Option<Duration>, Option<Duration>),
 ) -> Exit<J::Output, J::Error> {
     let mut failures = 0_u32;
 
@@ -49,8 +49,12 @@ pub(crate) async fn run<J: Task>(
         let result = attempt::execute(task, ctx.clone(), limit).await;
         let result = DropGuard::new(result, drop_safely);
 
+        let elapsed = started.elapsed();
+        if reset_after.is_some_and(|span| elapsed >= span) {
+            failures = 0;
+        }
         let next = {
-            let info = Attempt::new(ctx.attempt(), failures, started.elapsed(), &result);
+            let info = Attempt::new(ctx.attempt(), failures, elapsed, &result);
             if host.finish_attempt(&info).is_break() {
                 Ok(None)
             } else {
@@ -171,7 +175,14 @@ mod tests {
         let mut backoff = Backoff::exponential(ms(100), ms(800)).unwrap();
 
         let start = Instant::now();
-        let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
+        let exit = run(
+            &mut host,
+            &mut task,
+            &mut policy,
+            &mut backoff,
+            (None, None),
+        )
+        .await;
 
         assert_matches!(
             exit,
@@ -194,7 +205,14 @@ mod tests {
         };
         let mut policy = Restart::never();
         let mut backoff = Backoff::default();
-        let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
+        let exit = run(
+            &mut host,
+            &mut task,
+            &mut policy,
+            &mut backoff,
+            (None, None),
+        )
+        .await;
         assert_matches!(exit, Exit::Stopped);
         assert!(host.completed.is_empty());
     }
@@ -213,7 +231,14 @@ mod tests {
             };
             let mut backoff = Backoff::default();
 
-            let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
+            let exit = run(
+                &mut host,
+                &mut task,
+                &mut policy,
+                &mut backoff,
+                (None, None),
+            )
+            .await;
             assert_matches!(
                 exit,
                 Exit::Finished(Err(AttemptError::Task { error: 42, .. }))
@@ -239,7 +264,13 @@ mod tests {
             let mut backoff = Backoff::constant(delay);
 
             let start = Instant::now();
-            let owner = run(&mut host, &mut task, &mut policy, &mut backoff, None);
+            let owner = run(
+                &mut host,
+                &mut task,
+                &mut policy,
+                &mut backoff,
+                (None, None),
+            );
             let exit = tokio::time::timeout(2 * second, owner).await.unwrap();
             assert_matches!(exit, Exit::Stopped);
             assert_eq!(start.elapsed(), second);
@@ -255,8 +286,13 @@ mod tests {
         let mut policy = Restart::on_failure().max_retries(1);
         let mut backoff = Backoff::constant(Duration::ZERO);
         {
-            let mut owner =
-                std::pin::pin!(run(&mut host, &mut task, &mut policy, &mut backoff, None));
+            let mut owner = std::pin::pin!(run(
+                &mut host,
+                &mut task,
+                &mut policy,
+                &mut backoff,
+                (None, None)
+            ));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
 
             assert!(owner.as_mut().poll(&mut cx).is_pending());
@@ -278,7 +314,14 @@ mod tests {
             };
             let mut backoff = |_: u32| -> Duration { panic!("backoff") };
 
-            let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
+            let exit = run(
+                &mut host,
+                &mut task,
+                &mut policy,
+                &mut backoff,
+                (None, None),
+            )
+            .await;
             assert_matches!(exit, Exit::Panicked(reason) if reason == source);
             assert!(host.waits.is_empty());
         }
@@ -302,7 +345,14 @@ mod tests {
         let mut backoff = Backoff::constant(Duration::from_secs(60));
         let start = Instant::now();
 
-        let exit = run(&mut host, &mut task, &mut policy, &mut backoff, None).await;
+        let exit = run(
+            &mut host,
+            &mut task,
+            &mut policy,
+            &mut backoff,
+            (None, None),
+        )
+        .await;
         assert!(matches!(exit, Exit::Finished(Ok(()))));
         assert_eq!(dropped_at.get(), Some(start));
     }

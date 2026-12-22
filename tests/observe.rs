@@ -16,11 +16,7 @@ async fn idle(_: TaskContext) -> Result<(), ()> {
 #[tokio::test(start_paused = true)]
 async fn admission_counts_agree_across_retries_and_terminal_events() {
     for panic_in_policy in [false, true] {
-        let s = Supervisor::with_config(Config {
-            max_concurrent_attempts: Some(1),
-            ..Config::default()
-        })
-        .unwrap();
+        let s = Supervisor::with_config(Config::default().with_max_concurrent_attempts(1)).unwrap();
         let (_, mut events) = s.subscribe();
         let done = s
             .task(|ctx: TaskContext| ready(Err::<(), _>(ctx.attempt())))
@@ -80,11 +76,7 @@ async fn admission_counts_agree_across_retries_and_terminal_events() {
 
 #[tokio::test(start_paused = true)]
 async fn slow_cursor_detects_the_exact_gap_and_resyncs() {
-    let s = Supervisor::with_config(Config {
-        event_capacity: 2,
-        ..Config::default()
-    })
-    .unwrap();
+    let s = Supervisor::with_config(Config::default().with_event_capacity(2)).unwrap();
     let (initial, mut fast) = s.subscribe();
     let (_, mut slow) = s.subscribe();
     let mut revision = initial.revision;
@@ -120,11 +112,7 @@ async fn slow_cursor_detects_the_exact_gap_and_resyncs() {
 
 #[tokio::test(start_paused = true)]
 async fn atomic_replace_and_handoff_are_observed_as_whole_batches() {
-    let s = Supervisor::with_config(Config {
-        event_capacity: usize::MAX,
-        ..Config::default()
-    })
-    .unwrap();
+    let s = Supervisor::with_config(Config::default().with_event_capacity(usize::MAX)).unwrap();
     let a = s.submit("worker", idle).unwrap();
     tokio::task::yield_now().await;
     let (initial, mut events) = s.subscribe();

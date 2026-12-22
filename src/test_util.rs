@@ -1,6 +1,6 @@
 //! Test tasks without starting a supervisor.
 
-use tokio_util::sync::CancellationToken;
+use crate::context::StopSignal;
 
 use crate::{Key, TaskContext};
 
@@ -28,7 +28,7 @@ impl TestContext {
             next: TaskContext {
                 key: key.into(),
                 attempt: 1,
-                token: CancellationToken::new(),
+                token: StopSignal::new(),
             },
         }
     }

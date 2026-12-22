@@ -46,11 +46,7 @@ async fn one_winner_for_two_thousand_concurrent_submissions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_attempts_respect_the_cap_and_release_on_drop() {
-    let s = Supervisor::with_config(Config {
-        max_concurrent_attempts: Some(4),
-        ..Config::default()
-    })
-    .unwrap();
+    let s = Supervisor::with_config(Config::default().with_max_concurrent_attempts(4)).unwrap();
     let live = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let full = Arc::new(Notify::new());

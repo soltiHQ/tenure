@@ -17,7 +17,8 @@ use thiserror::Error;
 /// assert_eq!(linear.delay(2), Duration::from_secs(3));
 /// ```
 pub trait RetryDelay {
-    /// Receives the number of consecutive failures before this attempt.
+    /// Receives the number of previous consecutive failures, or zero if the
+    /// current attempt reached the configured stable-run reset threshold.
     fn delay(&mut self, retry: u32) -> Duration;
 }
 

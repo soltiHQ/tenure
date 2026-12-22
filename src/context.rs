@@ -1,4 +1,64 @@
-use tokio_util::sync::CancellationToken;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+use tokio::sync::Notify;
+
+// Record stop while holding the registry lock, without invoking any waker.
+// Publication happens after unlocking; the flag itself is never rolled back.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StopSignal(Arc<StopState>);
+
+#[derive(Debug, Default)]
+struct StopState {
+    bits: AtomicU8,
+    wake: Notify,
+}
+
+impl StopSignal {
+    const STOPPED: u8 = 1;
+    const PUBLISHED: u8 = 2;
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn mark(&self) {
+        self.0.bits.fetch_or(Self::STOPPED, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.bits.load(Ordering::Acquire) & Self::STOPPED != 0
+    }
+
+    pub(crate) fn is_published(&self) -> bool {
+        self.0.bits.load(Ordering::Acquire) & Self::PUBLISHED != 0
+    }
+
+    pub(crate) fn publish(&self) {
+        if self.0.bits.fetch_or(Self::PUBLISHED, Ordering::AcqRel) & Self::PUBLISHED == 0 {
+            self.0.wake.notify_waiters();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn cancel(&self) {
+        self.mark();
+        self.publish();
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let mut notified = std::pin::pin!(self.0.wake.notified());
+        std::future::poll_fn(|cx| {
+            if self.is_cancelled() {
+                std::task::Poll::Ready(())
+            } else {
+                notified.as_mut().poll(cx)
+            }
+        })
+        .await;
+    }
+}
 
 use crate::Key;
 
@@ -27,7 +87,7 @@ use crate::Key;
 pub struct TaskContext {
     pub(crate) key: Key,
     pub(crate) attempt: u32,
-    pub(crate) token: CancellationToken,
+    pub(crate) token: StopSignal,
 }
 
 impl TaskContext {

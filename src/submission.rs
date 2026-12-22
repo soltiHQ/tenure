@@ -10,12 +10,18 @@ use crate::owner::Exit;
 use crate::supervisor::Shared;
 use crate::{CancelResult, Control, Key, StopReason, TaskError};
 
-/// Identifies one accepted submission within a supervisor.
+/// Identifies one accepted submission in this process.
 ///
 /// All attempts of the same submission share this ID. A new submission
 /// under the same key gets a different ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SubmissionId(pub(crate) u64);
+pub struct SubmissionId(pub(crate) u64, pub(crate) u64);
+
+impl std::fmt::Display for SubmissionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.1, self.0)
+    }
+}
 
 /// The final result of one accepted submission.
 ///
@@ -183,7 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn completion_can_arrive_before_binding_the_id() {
-        let id = SubmissionId(7);
+        let id = SubmissionId(7, 0);
         let key = Key::from("worker");
         let (publisher, bind) = Handle::<u32, ()>::channel(key.clone(), Weak::new());
         let done = Completion::from_execution(id, key.clone(), 1, None, Exit::Finished(Ok(42)));
@@ -205,7 +211,7 @@ mod tests {
 
         let finish = |result: Result<Saved, FlushError>| {
             Completion::from_execution(
-                SubmissionId(7),
+                SubmissionId(7, 0),
                 Key::from("worker"),
                 2,
                 Some(StopReason::Shutdown),
@@ -234,7 +240,7 @@ mod tests {
     fn interruption_only_reports_a_known_stop_reason() {
         let finish = |reason| {
             Completion::<(), ()>::from_execution(
-                SubmissionId(8),
+                SubmissionId(8, 0),
                 Key::from("worker"),
                 1,
                 reason,
@@ -260,7 +266,7 @@ mod tests {
         #[derive(Debug)]
         struct Saved(u64);
 
-        let id = SubmissionId(9);
+        let id = SubmissionId(9, 0);
         let key = Key::from("worker");
         let (sender, bind) = Handle::<Saved, ()>::channel(key.clone(), Weak::new());
         let mut handle = bind(id);
@@ -289,7 +295,7 @@ mod tests {
     #[tokio::test]
     async fn losing_the_sender_before_admission_reports_interruption() {
         let (sender, bind) = Handle::<(), ()>::channel(Key::from("worker"), Weak::new());
-        let handle = bind(SubmissionId(10));
+        let handle = bind(SubmissionId(10, 0));
         let id = handle.id();
         let key = handle.key().clone();
         let control = handle.control();
@@ -306,7 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_handle_leaves_the_producer_running() {
-        let id = SubmissionId(11);
+        let id = SubmissionId(11, 0);
         let key = Key::from("worker");
         let (sender, bind) = Handle::<_, ()>::channel(key.clone(), Weak::new());
         let handle = bind(id);
@@ -354,7 +360,7 @@ mod tests {
         drop(shared);
 
         assert_eq!(first.cancel(5 * SECOND), Accepted);
-        assert_eq!(handle.cancel(Duration::ZERO), AlreadyRequested);
+        assert_eq!(handle.cancel(5 * SECOND), AlreadyRequested);
         assert!(!handle.is_finished());
         assert!(timeout(SECOND, second.wait()).await.is_err());
 

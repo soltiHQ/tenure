@@ -26,7 +26,7 @@ pub(crate) fn prepare<H: Host, J: Task>(
     task: J,
     policy: impl Policy<J::Output, J::Error>,
     backoff: impl RetryDelay,
-    limit: Option<Duration>,
+    timing: (Option<Duration>, Option<Duration>),
     expired: impl Future<Output = ()>,
     on_exit: impl FnOnce(H, Exit<J::Output, J::Error>),
 ) -> impl Future<Output = ()> {
@@ -50,7 +50,7 @@ pub(crate) fn prepare<H: Host, J: Task>(
             &mut state.task,
             &mut state.policy,
             &mut state.backoff,
-            limit,
+            timing,
         );
         tokio::select! {
             biased;
@@ -124,13 +124,21 @@ mod tests {
         };
 
         let host = TestContext::new("report");
-        prepare(host, task, policy, backoff, None, pending(), |_, exit| {
-            log.push("exit");
-            assert_matches!(
-                exit,
-                Exit::Finished(Ok(value)) if value == "done"
-            );
-        })
+        prepare(
+            host,
+            task,
+            policy,
+            backoff,
+            (None, None),
+            pending(),
+            |_, exit| {
+                log.push("exit");
+                assert_matches!(
+                    exit,
+                    Exit::Finished(Ok(value)) if value == "done"
+                );
+            },
+        )
         .await;
         assert_eq!(
             *log.0.lock().unwrap(),
@@ -161,7 +169,7 @@ mod tests {
             task,
             Restart::never(),
             Backoff::default(),
-            None,
+            (None, None),
             expired,
             move |_, exit| {
                 assert_matches!(exit, Exit::Stopped);

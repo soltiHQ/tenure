@@ -7,21 +7,35 @@
 //!
 //! ```
 //! # use tenure::Supervisor;
-//! use tenure::observe::RecvError;
+//! use tenure::observe::{Change, RecvError};
 //! # async fn watch(supervisor: &Supervisor) {
-//! let (mut view, mut events) = supervisor.subscribe();
+//! let (snapshot, mut events) = supervisor.subscribe();
+//! let mut closed = snapshot.closed;
+//! let mut view: std::collections::HashMap<_, _> =
+//!     snapshot.submissions.into_iter().map(|status| (status.id, status)).collect();
 //! loop {
 //!     match events.recv().await {
 //!         Ok(event) => {
-//!             // Apply the whole batch to a local projection, or take a fresh view.
-//!             assert!(event.revision > view.revision);
-//!             view = events.resync();
+//!             for change in event.changes.iter() {
+//!                 match change {
+//!                     Change::Updated(status) => { view.insert(status.id, status.clone()); }
+//!                     Change::Finished { id, .. } => { view.remove(id); }
+//!                     Change::Shutdown => closed = true,
+//!                     _ => {}
+//!                 }
+//!             }
 //!         }
-//!         Err(RecvError::Lagged(_)) => view = events.resync(),
+//!         Err(RecvError::Lagged(_)) => {
+//!             let snapshot = events.resync();
+//!             closed = snapshot.closed;
+//!             view = snapshot.submissions.into_iter().map(|status| (status.id, status)).collect();
+//!         }
+//!
 //!         Err(RecvError::Closed) => break, // All accepted submissions have drained.
 //!         Err(_) => break,
 //!     }
 //! }
+//! # let _ = (closed, view);
 //! # }
 //! ```
 
@@ -296,4 +310,13 @@ impl Journal {
         *cursor = event.revision;
         Some(Ok(event))
     }
+}
+
+/// Current owner and optional waiting replacement for a key.
+#[derive(Debug, Clone)]
+pub struct KeySnapshot {
+    /// Submission that still owns the key.
+    pub owner: Status,
+    /// Replacement waiting for the owner's cleanup.
+    pub reservation: Option<Status>,
 }

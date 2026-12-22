@@ -10,10 +10,7 @@ async fn worker(ctx: TaskContext) -> Result<(), ()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let supervisor = Supervisor::with_config(Config {
-        event_capacity: 2,
-        ..Config::default()
-    })?;
+    let supervisor = Supervisor::with_config(Config::default().with_event_capacity(2))?;
     let (initial, mut events) = supervisor.subscribe();
     println!("{} active at startup", initial.submissions.len());
 

@@ -2,8 +2,8 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::context::StopSignal;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio_util::sync::CancellationToken;
 
 use super::Shared;
 use crate::observe::{AttemptResult, FinishKind, Phase};
@@ -17,7 +17,7 @@ pub(super) struct Gate<T, E> {
     pub(super) shared: Arc<Shared>,
     pub(super) key: Key,
     pub(super) id: SubmissionId,
-    pub(super) token: CancellationToken,
+    pub(super) token: StopSignal,
     pub(super) permit: Option<OwnedSemaphorePermit>,
     pub(super) publisher: Publisher<T, E>,
 }

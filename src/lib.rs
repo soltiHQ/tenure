@@ -2,7 +2,7 @@
 //!
 //! A [`Supervisor`] accepts tasks that return `Result<T, E>`. A submission
 //! owns one [`Key`] across its attempts, including any delay between retries.
-//! It gets a fresh [`SubmissionId`] scoped to that supervisor.
+//! It gets a fresh, process-unique [`SubmissionId`].
 //!
 //! # Getting started
 //!

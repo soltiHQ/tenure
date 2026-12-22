@@ -16,7 +16,8 @@ pub use restart::Restart;
 pub struct Attempt<'a, T, E> {
     /// Attempt number, starting at one.
     pub number: u32,
-    /// Consecutive failures immediately before this attempt.
+    /// Consecutive failures immediately before this attempt, or zero if this
+    /// attempt reached the configured stable-run reset threshold.
     pub previous_failures: u32,
     /// Time spent executing this attempt.
     pub elapsed: Duration,

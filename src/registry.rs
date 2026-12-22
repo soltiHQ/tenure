@@ -1,18 +1,21 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
+use crate::context::StopSignal;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
-use crate::observe::{Change, FinishKind, Journal, Phase, Snapshot, Status};
+use crate::observe::{Change, FinishKind, Journal, KeySnapshot, Phase, Snapshot, Status};
 use crate::state::{KeyState, Replacement, Reservation};
 use crate::{CancelResult, Key, StopReason, SubmissionId, SubmitError};
 
 struct Entry<P> {
     state: KeyState<P>,
-    token: CancellationToken,
+    token: StopSignal,
     deadline: Option<Instant>,
+    deadline_wake: Option<Arc<Notify>>,
     attempts: u32,
     phase: Phase,
 }
@@ -28,14 +31,31 @@ pub(crate) enum Skipped {
 #[must_use]
 pub(crate) enum Effect<P> {
     None,
-    Wake(CancellationToken),
-    Removed(Reservation<P>, Skipped),
+    Wake(StopSignal),
+    Removed(Reservation<P>, Skipped, Option<StopSignal>),
 }
 
 impl<P> Entry<P> {
+    fn tighten(&mut self, grace: Duration) -> bool {
+        let Some(deadline) = Instant::now().checked_add(grace) else {
+            return false;
+        };
+        if self.deadline.is_none_or(|old| deadline < old) {
+            self.deadline = Some(deadline);
+            true
+        } else {
+            false
+        }
+    }
+
     fn stop(&mut self, grace: Duration) -> Effect<P> {
-        self.deadline = Instant::now().checked_add(grace);
+        self.token.mark();
+        self.tighten(grace);
         Effect::Wake(self.token.clone())
+    }
+
+    fn pending_signal(&self) -> Option<StopSignal> {
+        (!self.token.is_published()).then(|| self.token.clone())
     }
 
     fn owner(&self, key: &Key) -> Status {
@@ -54,6 +74,24 @@ impl<P> Entry<P> {
     }
 }
 
+// Allocate a wake target only for an owner actually waiting on its grace.
+fn tighten<P>(
+    entry: &mut Entry<P>,
+    grace: Duration,
+    wakes: &mut Option<(Arc<Notify>, Vec<Arc<Notify>>)>,
+) {
+    entry.tighten(grace);
+    // The earlier dispatcher may have committed this deadline and been
+    // delayed in another owner's wake callback. Re-notify this owner.
+    if let Some(wake) = &entry.deadline_wake {
+        if let Some((_, rest)) = wakes {
+            rest.push(wake.clone());
+        } else {
+            *wakes = Some((wake.clone(), Vec::new()));
+        }
+    }
+}
+
 fn reservation(key: &Key, id: SubmissionId) -> Status {
     Status {
         key: key.clone(),
@@ -64,7 +102,13 @@ fn reservation(key: &Key, id: SubmissionId) -> Status {
     }
 }
 
-fn remove<P>(journal: &mut Journal, key: &Key, old: Reservation<P>, why: Skipped) -> Effect<P> {
+fn remove<P>(
+    journal: &mut Journal,
+    key: &Key,
+    old: Reservation<P>,
+    why: Skipped,
+    signal: Option<StopSignal>,
+) -> Effect<P> {
     journal.record(|| {
         let (stop_reason, result) = match why {
             Skipped::Cancelled(reason) => (Some(reason), FinishKind::Cancelled),
@@ -78,12 +122,14 @@ fn remove<P>(journal: &mut Journal, key: &Key, old: Reservation<P>, why: Skipped
             result,
         }
     });
-    Effect::Removed(old, why)
+    Effect::Removed(old, why, signal)
 }
 
 pub(crate) struct Registry<P> {
     keys: HashMap<Key, Entry<P>>,
     last_id: u64,
+    scope: u64,
+    pub(crate) deadline_wakes: Option<(Arc<Notify>, Vec<Arc<Notify>>)>,
     max_keys: Option<usize>,
     closed: bool,
     // Includes retired submissions whose completion is still being published.
@@ -94,7 +140,7 @@ pub(crate) struct Registry<P> {
 pub(crate) struct Finish<P> {
     pub(crate) attempts: u32,
     pub(crate) reason: Option<StopReason>,
-    pub(crate) next: Option<(Reservation<P>, CancellationToken)>,
+    pub(crate) next: Option<(Reservation<P>, StopSignal)>,
 }
 
 #[cfg(test)]
@@ -106,7 +152,17 @@ impl<P> Default for Registry<P> {
 
 impl<P> Registry<P> {
     pub(crate) fn new(max_keys: Option<usize>, capacity: usize) -> Self {
+        static NEXT_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let scope = NEXT_SCOPE
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |id| id.checked_add(1),
+            )
+            .expect("supervisor identity exhausted");
         Self {
+            scope,
+            deadline_wakes: None,
             keys: HashMap::new(),
             last_id: 0,
             max_keys,
@@ -114,6 +170,20 @@ impl<P> Registry<P> {
             outstanding: 0,
             journal: Journal::new(capacity),
         }
+    }
+
+    pub(crate) fn lookup(&self, key: &Key) -> Option<KeySnapshot> {
+        let entry = self.keys.get(key)?;
+        let pending = match &entry.state {
+            KeyState::Stopping { pending, .. } => {
+                pending.as_ref().map(|next| reservation(key, next.id))
+            }
+            _ => None,
+        };
+        Some(KeySnapshot {
+            owner: entry.owner(key),
+            reservation: pending,
+        })
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -135,18 +205,16 @@ impl<P> Registry<P> {
         }
     }
 
-    pub(crate) fn submit(
-        &mut self,
-        key: &Key,
-    ) -> Result<(SubmissionId, CancellationToken), SubmitError> {
+    pub(crate) fn submit(&mut self, key: &Key) -> Result<(SubmissionId, StopSignal), SubmitError> {
         let id = self.next_id()?;
         if self.max_keys.is_some_and(|max| self.keys.len() >= max) && !self.keys.contains_key(key) {
             return Err(SubmitError::KeyLimit);
         }
         let entry = self.keys.entry(key.clone()).or_insert_with(|| Entry {
             state: KeyState::Vacant,
-            token: CancellationToken::new(),
+            token: StopSignal::new(),
             deadline: None,
+            deadline_wake: None,
             attempts: 0,
             phase: Phase::Ready,
         });
@@ -157,6 +225,22 @@ impl<P> Registry<P> {
         self.outstanding += 1;
         self.journal.record(|| Change::Updated(entry.owner(key)));
         Ok((id, entry.token.clone()))
+    }
+
+    pub(crate) fn deadline_waiter(&mut self, key: &Key, id: SubmissionId) -> Option<Arc<Notify>> {
+        let entry = self.keys.get_mut(key)?;
+        if matches!(entry.state, KeyState::Stopping { owner, .. } if owner == id)
+            && entry.deadline.is_none_or(|at| at > Instant::now())
+        {
+            Some(
+                entry
+                    .deadline_wake
+                    .get_or_insert_with(|| Arc::new(Notify::new()))
+                    .clone(),
+            )
+        } else {
+            None
+        }
     }
 
     pub(crate) fn deadline(&self, key: &Key, id: SubmissionId) -> Option<Instant> {
@@ -203,7 +287,7 @@ impl<P> Registry<P> {
     pub(crate) fn replace(
         &mut self,
         key: &Key,
-        target: SubmissionId,
+        target: Option<SubmissionId>,
         work: P,
         grace: Duration,
     ) -> Result<(SubmissionId, Effect<P>), (SubmitError, P)> {
@@ -214,6 +298,11 @@ impl<P> Registry<P> {
         let Some(entry) = self.keys.get_mut(key) else {
             return Err((SubmitError::StaleTarget, work));
         };
+        let target = target.unwrap_or_else(|| match &entry.state {
+            KeyState::Occupied(owner) => *owner,
+            KeyState::Stopping { owner, pending, .. } => pending.as_ref().map_or(*owner, |p| p.id),
+            KeyState::Vacant => unreachable!("vacant entries are not stored"),
+        });
         let next = Reservation { id, work };
         let effect = match entry.state.replace(target, next) {
             Replacement::Rejected(next) => return Err((SubmitError::StaleTarget, next.work)),
@@ -221,9 +310,20 @@ impl<P> Registry<P> {
                 self.journal.record(|| Change::Updated(entry.owner(key)));
                 entry.stop(grace)
             }
-            Replacement::Reserved => Effect::None,
+            Replacement::Reserved => {
+                tighten(entry, grace, &mut self.deadline_wakes);
+                // The earlier stop may have committed without signalling yet.
+                entry.pending_signal().map_or(Effect::None, Effect::Wake)
+            }
             Replacement::Superseded(old) => {
-                remove(&mut self.journal, key, old, Skipped::Superseded)
+                tighten(entry, grace, &mut self.deadline_wakes);
+                remove(
+                    &mut self.journal,
+                    key,
+                    old,
+                    Skipped::Superseded,
+                    entry.pending_signal(),
+                )
             }
         };
         self.last_id = id.0;
@@ -249,10 +349,15 @@ impl<P> Registry<P> {
                 key,
                 old,
                 Skipped::Cancelled(StopReason::Requested),
+                entry.pending_signal(),
             ),
             None if result == CancelResult::Accepted => {
                 self.journal.record(|| Change::Updated(entry.owner(key)));
                 entry.stop(grace)
+            }
+            None if result == CancelResult::AlreadyRequested => {
+                tighten(entry, grace, &mut self.deadline_wakes);
+                entry.pending_signal().map_or(Effect::None, Effect::Wake)
             }
             None => Effect::None,
         };
@@ -281,7 +386,8 @@ impl<P> Registry<P> {
         });
         let next = if let Some(job) = release.next {
             entry.deadline = None;
-            entry.token = CancellationToken::new();
+            entry.deadline_wake = None;
+            entry.token = StopSignal::new();
             entry.phase = Phase::Ready;
             entry.attempts = 0;
             self.journal.record(|| Change::Updated(entry.owner(key)));
@@ -297,18 +403,28 @@ impl<P> Registry<P> {
         })
     }
 
-    pub(crate) fn close(&mut self, grace: Duration) -> Vec<Effect<P>> {
+    pub(crate) fn close(&mut self, grace: Duration, tighten_existing: bool) -> Vec<Effect<P>> {
         let mut effects = Vec::new();
-        if self.closed {
-            return effects;
+        if !self.closed {
+            self.closed = true;
+            self.journal.record(|| Change::Shutdown);
         }
-        self.closed = true;
-        self.journal.record(|| Change::Shutdown);
         for (key, entry) in &mut self.keys {
             let (stop, pending) = entry.state.shutdown();
             if stop {
                 self.journal.record(|| Change::Updated(entry.owner(key)));
+            }
+            if stop {
                 effects.push(entry.stop(grace));
+            } else {
+                if tighten_existing {
+                    tighten(entry, grace, &mut self.deadline_wakes);
+                }
+                // A subscriber may reenter after the registry transition but
+                // before the operation that first requested stop signals it.
+                if let Some(token) = entry.pending_signal() {
+                    effects.push(Effect::Wake(token));
+                }
             }
             if let Some(old) = pending {
                 effects.push(remove(
@@ -316,6 +432,7 @@ impl<P> Registry<P> {
                     key,
                     old,
                     Skipped::Cancelled(StopReason::Shutdown),
+                    None,
                 ));
             }
         }
@@ -337,7 +454,7 @@ impl<P> Registry<P> {
         }
         self.last_id
             .checked_add(1)
-            .map(SubmissionId)
+            .map(|sequence| SubmissionId(sequence, self.scope))
             .ok_or(SubmitError::IdExhausted)
     }
 }
@@ -366,7 +483,7 @@ mod tests {
 
         for key in [&billing, &Key::from("missing")] {
             assert_matches!(
-                registry.replace(key, a, Job("new"), GRACE),
+                registry.replace(key, Some(a), Job("new"), GRACE),
                 Err((StaleTarget, Job("new")))
             );
             assert_matches!(registry.cancel(key, a, GRACE), (Finished, Effect::None));
@@ -381,17 +498,19 @@ mod tests {
         let mut registry = Registry::default();
         let key = Key::from("worker");
         let (a, _) = registry.submit(&key).unwrap();
-        let (b, Wake(wake)) = registry.replace(&key, a, Job("B"), GRACE).unwrap() else {
+        let (b, Wake(wake)) = registry.replace(&key, Some(a), Job("B"), GRACE).unwrap() else {
             panic!("the first replacement must wake A");
         };
         assert_matches!(
-            registry.replace(&key, a, Job("stale"), GRACE),
+            registry.replace(&key, Some(a), Job("stale"), GRACE),
             Err((StaleTarget, Job("stale")))
         );
 
-        let (c, effect) = registry.replace(&key, b, Job("C"), Duration::ZERO).unwrap();
-        assert_matches!(effect, Removed(Reservation { id, work: Job("B") }, Skipped::Superseded) if id == b);
-        assert_eq!(registry.deadline(&key, a), Some(Instant::now() + GRACE));
+        let (c, effect) = registry
+            .replace(&key, Some(b), Job("C"), Duration::ZERO)
+            .unwrap();
+        assert_matches!(effect, Removed(Reservation { id, work: Job("B") }, Skipped::Superseded, _) if id == b);
+        assert_eq!(registry.deadline(&key, a), Some(Instant::now()));
         assert!(registry.phase(&key, a, Phase::Ready).is_break());
         assert!(registry.phase(&key, c, Phase::Ready).is_break());
 
@@ -415,11 +534,13 @@ mod tests {
         let key = Key::from("sync");
         let (a, _) = registry.submit(&key).unwrap();
         assert_matches!(registry.cancel(&key, a, GRACE), (Accepted, Wake(_)));
-        let (b, effect) = registry.replace(&key, a, Job("B"), Duration::ZERO).unwrap();
-        assert_matches!(effect, Effect::None);
+        let (b, effect) = registry
+            .replace(&key, Some(a), Job("B"), Duration::ZERO)
+            .unwrap();
+        assert_matches!(effect, Effect::Wake(_));
         assert_matches!(
             registry.cancel(&key, b, GRACE),
-            (Accepted, Removed(Reservation { id, work: Job("B") }, Skipped::Cancelled(StopReason::Requested))) if id == b
+            (Accepted, Removed(Reservation { id, work: Job("B") }, Skipped::Cancelled(StopReason::Requested), _)) if id == b
         );
         assert_matches!(registry.cancel(&key, b, GRACE), (Finished, Effect::None));
         assert_matches!(registry.submit(&key), Err(KeyBusy));
@@ -437,16 +558,16 @@ mod tests {
         };
         let key = Key::from("last");
         let (a, _) = registry.submit(&key).unwrap();
-        assert_eq!(a, SubmissionId(u64::MAX - 1));
+        assert_eq!(a, SubmissionId(u64::MAX - 1, registry.scope));
         assert_matches!(registry.submit(&key), Err(KeyBusy));
         assert_matches!(
-            registry.replace(&key, SubmissionId(1), Job("X"), GRACE),
+            registry.replace(&key, Some(SubmissionId(1, 0)), Job("X"), GRACE),
             Err((StaleTarget, Job("X")))
         );
-        let (b, _) = registry.replace(&key, a, Job("B"), GRACE).unwrap();
-        assert_eq!(b, SubmissionId(u64::MAX));
+        let (b, _) = registry.replace(&key, Some(a), Job("B"), GRACE).unwrap();
+        assert_eq!(b, SubmissionId(u64::MAX, registry.scope));
         assert_matches!(
-            registry.replace(&key, b, Job("C"), GRACE),
+            registry.replace(&key, Some(b), Job("C"), GRACE),
             Err((IdExhausted, Job("C")))
         );
         let (next, token) = registry.finish(&key, a, None).unwrap().next.unwrap();

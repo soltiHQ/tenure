@@ -21,31 +21,19 @@ async fn idle(_: TaskContext) -> Result<(), ()> {
 fn invalid_settings_fail_before_runtime_lookup() {
     for (config, error) in [
         (
-            Config {
-                max_keys: Some(0),
-                ..Config::default()
-            },
+            Config::default().with_max_keys(0),
             ConfigError::InvalidKeyLimit,
         ),
         (
-            Config {
-                event_capacity: 0,
-                ..Config::default()
-            },
+            Config::default().with_event_capacity(0),
             ConfigError::InvalidEventCapacity,
         ),
         (
-            Config {
-                max_concurrent_attempts: Some(0),
-                ..Config::default()
-            },
+            Config::default().with_max_concurrent_attempts(0),
             ConfigError::InvalidConcurrency,
         ),
         (
-            Config {
-                max_concurrent_attempts: Some(usize::MAX),
-                ..Config::default()
-            },
+            Config::default().with_max_concurrent_attempts(usize::MAX),
             ConfigError::InvalidConcurrency,
         ),
         (Config::default(), ConfigError::NoRuntime),
@@ -148,11 +136,7 @@ async fn completion_and_key_reuse_do_not_cancel_an_old_context() {
 
 #[tokio::test(start_paused = true)]
 async fn a_nested_submission_needs_its_own_attempt_permit() {
-    let s = Supervisor::with_config(Config {
-        max_concurrent_attempts: Some(1),
-        ..Config::default()
-    })
-    .unwrap();
+    let s = Supervisor::with_config(Config::default().with_max_concurrent_attempts(1)).unwrap();
     let nested = s.clone();
     let parent = s
         .submit("parent", move |_: TaskContext| {
@@ -175,11 +159,11 @@ async fn a_nested_submission_needs_its_own_attempt_permit() {
 
 #[tokio::test(start_paused = true)]
 async fn backoff_keeps_the_key_but_releases_the_only_permit() {
-    let s = Supervisor::with_config(Config {
-        max_concurrent_attempts: Some(1),
-        max_keys: Some(2),
-        ..Config::default()
-    })
+    let s = Supervisor::with_config(
+        Config::default()
+            .with_max_concurrent_attempts(1)
+            .with_max_keys(2),
+    )
     .unwrap();
     let (_, mut events) = s.subscribe();
     let job = s
@@ -208,11 +192,7 @@ async fn backoff_keeps_the_key_but_releases_the_only_permit() {
 
 #[tokio::test(start_paused = true)]
 async fn cancellation_interrupts_admission_and_timeout_only_counts_execution() {
-    let s = Supervisor::with_config(Config {
-        max_concurrent_attempts: Some(1),
-        ..Config::default()
-    })
-    .unwrap();
+    let s = Supervisor::with_config(Config::default().with_max_concurrent_attempts(1)).unwrap();
     let started = std::sync::Arc::new(Notify::new());
     let ready_signal = started.clone();
     let owner = s
@@ -248,11 +228,7 @@ async fn cancellation_interrupts_admission_and_timeout_only_counts_execution() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_detaches_reservations_and_keeps_the_first_stop() {
-    let s = Supervisor::with_config(Config {
-        max_keys: Some(1),
-        ..Config::default()
-    })
-    .unwrap();
+    let s = Supervisor::with_config(Config::default().with_max_keys(1)).unwrap();
     let a = s.submit("job", idle).unwrap();
     tokio::task::yield_now().await;
     let start = Instant::now();
@@ -263,7 +239,7 @@ async fn shutdown_detaches_reservations_and_keeps_the_first_stop() {
         .unwrap();
     let key = a.key().clone();
     let id = a.id();
-    assert!(timeout(SECOND, s.shutdown(Duration::ZERO)).await.is_err());
+    assert!(timeout(SECOND, s.shutdown(5 * SECOND)).await.is_err());
     assert!(s.snapshot().closed);
     assert_matches!(s.submit("x", idle), Err(SubmitError::Closed));
     assert_matches!(s.replace(&key, id, SECOND, idle), Err(SubmitError::Closed));
@@ -278,7 +254,7 @@ async fn shutdown_detaches_reservations_and_keeps_the_first_stop() {
     );
     let ((), ()) = tokio::join!(s.shutdown(SECOND), s.shutdown(Duration::ZERO));
     assert!(a.is_finished());
-    assert_eq!(start.elapsed(), 5 * SECOND);
+    assert_eq!(start.elapsed(), SECOND);
     assert_eq!(a.await.stop_reason, Some(StopReason::Replaced));
     assert!(s.snapshot().submissions.is_empty());
 }
@@ -385,11 +361,7 @@ async fn a_thousand_sleeping_owners_drain_without_retrying() {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let s = Supervisor::with_config(Config {
-        max_concurrent_attempts: Some(4),
-        ..Config::default()
-    })
-    .unwrap();
+    let s = Supervisor::with_config(Config::default().with_max_concurrent_attempts(4)).unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let all_waiting = Arc::new(Notify::new());
     let mut handles = Vec::new();
@@ -422,4 +394,149 @@ async fn a_thousand_sleeping_owners_drain_without_retrying() {
         assert_eq!(done.attempts, 1);
         assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn infinite_grace_can_be_shortened_by_repeated_shutdown() {
+    use tenure::observe::RecvError;
+    let s = Supervisor::new().unwrap();
+    let (_, mut events) = s.subscribe();
+    let job = s.submit("worker", idle).unwrap();
+    tokio::task::yield_now().await;
+    assert!(timeout(SECOND, s.shutdown(Duration::MAX)).await.is_err());
+    assert_eq!(job.cancel(4 * SECOND), CancelResult::AlreadyRequested);
+    assert_eq!(job.cancel(Duration::MAX), CancelResult::AlreadyRequested);
+    timeout(SECOND, s.shutdown(Duration::ZERO)).await.unwrap();
+    assert_eq!(job.await.stop_reason, Some(StopReason::Shutdown));
+    loop {
+        match events.recv().await {
+            Ok(_) => {}
+            Err(RecvError::Closed) => break,
+            Err(err) => panic!("{err:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn foreign_ids_cannot_target_equal_keys_and_current_replace_is_atomic() {
+    let a = Supervisor::with_config(Config::default().with_max_keys(1)).unwrap();
+    let b = Supervisor::new().unwrap();
+    let first = a.submit("same", idle).unwrap();
+    let foreign = b.submit("same", idle).unwrap();
+    let key = first.key();
+    assert_ne!(first.id(), foreign.id());
+    assert_eq!(
+        a.cancel(key, foreign.id(), Duration::ZERO),
+        CancelResult::Finished
+    );
+    assert_matches!(
+        a.replace(key, foreign.id(), Duration::ZERO, idle),
+        Err(SubmitError::StaleTarget)
+    );
+    assert_matches!(a.submit("same", idle), Err(SubmitError::KeyBusy));
+    assert_matches!(a.submit("other", idle), Err(SubmitError::KeyLimit));
+    let next = a.replace_current(key, idle, Duration::MAX).unwrap();
+    let view = a.lookup(key).unwrap();
+    assert_eq!(view.owner.id, first.id());
+    assert_eq!(view.reservation.unwrap().id, next.id());
+    let last = a
+        .replace_current(key, |_: TaskContext| ready(Ok::<_, ()>(42)), Duration::ZERO)
+        .unwrap();
+    assert_matches!(next.await.result, Err(TaskError::Superseded));
+    assert_eq!(first.await.stop_reason, Some(StopReason::Replaced));
+    assert_eq!(last.await.result.unwrap(), 42);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stable_failure_resets_retry_budget_and_delay() {
+    let s = Supervisor::new().unwrap();
+    let streaks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = streaks.clone();
+    let job = s
+        .task(|ctx: TaskContext| async move {
+            if ctx.attempt() == 2 {
+                tokio::time::sleep(SECOND).await;
+            }
+            if ctx.attempt() == 3 { Ok(42) } else { Err(()) }
+        })
+        .policy(Restart::on_failure().max_retries(1))
+        .backoff(move |failures| {
+            seen.lock().unwrap().push(failures);
+            Duration::ZERO
+        })
+        .reset_after(SECOND)
+        .submit("retry")
+        .unwrap();
+    assert_eq!(job.await.result.unwrap(), 42);
+    assert_eq!(*streaks.lock().unwrap(), [0, 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_signals_every_owner_before_dropping_a_reservation() {
+    let s = Supervisor::new().unwrap();
+    let (tx_a, rx_a) = tokio::sync::oneshot::channel();
+    let (tx_b, rx_b) = tokio::sync::oneshot::channel();
+    let owner = move |ctx: TaskContext| {
+        let _ = tx_a.send(ctx.clone());
+        idle(ctx)
+    };
+    let peer = move |ctx: TaskContext| {
+        let _ = tx_b.send(ctx.clone());
+        idle(ctx)
+    };
+    // A one-shot sender makes the closure FnOnce; adapt via the task's mutable state.
+    let (mut owner, mut peer) = (Some(owner), Some(peer));
+    let a = s
+        .submit("a", move |ctx| owner.take().unwrap()(ctx))
+        .unwrap();
+    let b = s.submit("b", move |ctx| peer.take().unwrap()(ctx)).unwrap();
+    let (a_ctx, b_ctx) = (rx_a.await.unwrap(), rx_b.await.unwrap());
+    let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = checked.clone();
+    let guard = std::mem::DropGuard::new((), move |()| {
+        use std::sync::atomic::Ordering::Relaxed;
+        flag.store(a_ctx.is_cancelled() && b_ctx.is_cancelled(), Relaxed);
+    });
+    let reserved = s
+        .replace(a.key(), a.id(), Duration::MAX, move |_: TaskContext| {
+            let _ = &guard;
+            ready(Ok::<_, ()>(()))
+        })
+        .unwrap();
+    s.shutdown(Duration::ZERO).await;
+    assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(a.await.stop_reason, Some(StopReason::Replaced));
+    assert_eq!(b.await.stop_reason, Some(StopReason::Shutdown));
+    assert_eq!(reserved.await.stop_reason, Some(StopReason::Shutdown));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cooperative_result_is_observed_deciding_while_stopping() {
+    let s = Supervisor::new().unwrap();
+    let (_, mut events) = s.subscribe();
+    let started = std::sync::Arc::new(Notify::new());
+    let signal = started.clone();
+    let task = s
+        .submit("cooperative", move |ctx: TaskContext| {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                ctx.cancelled().await;
+                Ok::<_, ()>(42)
+            }
+        })
+        .unwrap();
+    started.notified().await;
+    assert_eq!(task.cancel(SECOND), CancelResult::Accepted);
+    assert_eq!(task.await.result.unwrap(), 42);
+    s.shutdown(SECOND).await;
+    let mut found = false;
+    while let Ok(event) = events.recv().await {
+        found |= event.changes.iter().any(|change| {
+            matches!(change,
+            Change::Updated(status) if matches!(status.phase, Phase::Deciding { .. })
+                && status.stop_reason == Some(StopReason::Requested))
+        });
+    }
+    assert!(found);
 }

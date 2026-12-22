@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio_util::sync::CancellationToken;
+use crate::context::StopSignal;
 
 use super::{Shared, gate::Gate};
 use crate::owner::lifecycle;
@@ -12,7 +12,7 @@ use crate::{Completion, Key, SubmissionId, Task, TaskError};
 
 /// Resolve a reservation after releasing the registry lock.
 pub(super) trait Pending: Send {
-    fn start(self: Box<Self>, id: SubmissionId, shared: Arc<Shared>, token: CancellationToken);
+    fn start(self: Box<Self>, id: SubmissionId, shared: Arc<Shared>, token: StopSignal);
     fn skip(self: Box<Self>, id: SubmissionId, why: Skipped);
     fn reject(self: Box<Self>);
 }
@@ -24,6 +24,7 @@ pub(super) struct Prepared<J: Task, P, B> {
     pub(super) policy: P,
     pub(super) backoff: B,
     pub(super) limit: Option<Duration>,
+    pub(super) reset_after: Option<Duration>,
     pub(super) publisher: Publisher<J::Output, J::Error>,
 }
 
@@ -36,7 +37,7 @@ where
     P: Policy<J::Output, J::Error> + Send + 'static,
     B: RetryDelay + Send + 'static,
 {
-    pub(super) fn launch(self, id: SubmissionId, shared: &Arc<Shared>, token: CancellationToken) {
+    pub(super) fn launch(self, id: SubmissionId, shared: &Arc<Shared>, token: StopSignal) {
         let gate = Gate {
             shared: shared.clone(),
             key: self.key.clone(),
@@ -53,7 +54,7 @@ where
             self.task,
             self.policy,
             self.backoff,
-            self.limit,
+            (self.limit, self.reset_after),
             async move { watcher.expired(&self.key, id, token).await },
             Gate::finish,
         );
@@ -70,7 +71,7 @@ where
     P: Policy<J::Output, J::Error> + Send + 'static,
     B: RetryDelay + Send + 'static,
 {
-    fn start(self: Box<Self>, id: SubmissionId, shared: Arc<Shared>, token: CancellationToken) {
+    fn start(self: Box<Self>, id: SubmissionId, shared: Arc<Shared>, token: StopSignal) {
         self.launch(id, &shared, token);
     }
 
@@ -102,6 +103,7 @@ mod tests {
     use std::future::ready;
     use std::mem::DropGuard;
     use std::sync::Weak;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::policy::{Backoff, Restart};
@@ -120,6 +122,7 @@ mod tests {
             policy: Restart::never(),
             backoff: Backoff::default(),
             limit: None,
+            reset_after: None,
             publisher,
         });
 
@@ -136,7 +139,7 @@ mod tests {
             Skipped::Cancelled(StopReason::Requested),
             Skipped::Superseded,
         ] {
-            let id = SubmissionId(7);
+            let id = SubmissionId(7, 0);
             let key = Key::from("report");
             let (publisher, bind) = Handle::channel(key.clone(), Weak::new());
             let handle = bind(id);
@@ -157,6 +160,7 @@ mod tests {
                 policy: Restart::never(),
                 backoff: Backoff::default(),
                 limit: None,
+                reset_after: None,
                 publisher,
             });
 
