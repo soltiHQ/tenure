@@ -94,9 +94,10 @@ delay.
 
 ### Ownership and replacement
 
-Keys are scoped to their supervisor. Submission IDs are unique within the process. A normal submission to a busy
-key returns `SubmitError::KeyBusy`, even during backoff. Use the key and ID from
-the same supervisor for targeted commands.
+Keys are scoped to their supervisor. Submission IDs are unique within the
+process. A normal submission to a busy key returns `SubmitError::KeyBusy`, even
+during backoff. Use the key and ID from the same supervisor for targeted
+commands.
 
 1. Replacing A with B requests a stop of A and reserves B.
 1. While B is pending, target B to replace it with C. B receives `Superseded`
@@ -144,10 +145,11 @@ parent attempt.
 
 Await `shutdown(grace)` from outside supervised tasks. The first poll closes
 admission, cancels waiting replacements and signals owners. The first stop
-reason for each owner wins; later explicit requests can shorten, but never extend, the deadline. Repeated shutdown calls wait
-for the same drain. Dropping the last supervisor initiates a zero-grace stop for
-owners still running. Keep a supervisor alive while using handles. Prefer
-explicit shutdown, especially if tasks capture supervisor clones.
+reason for each owner wins; later explicit requests can shorten, but never
+extend, the deadline. Repeated shutdown calls wait for the same drain. Dropping
+the last supervisor initiates a zero-grace stop for owners still running. Keep a
+supervisor alive while using handles. Prefer explicit shutdown, especially if
+tasks capture supervisor clones.
 
 ### Observe safely
 
