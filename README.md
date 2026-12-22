@@ -176,4 +176,3 @@ never acknowledge events or block execution waiting for delivery.
 - Unwinding panics in task creation, polling and policy evaluation are
   classified separately. The normal panic hook can still run. With
   `panic = "abort"` a panic ends the process.
-
