@@ -71,18 +71,12 @@ mod tests {
         assert!(test.next_attempt().is_cancelled());
     }
 
-    #[tokio::test]
-    async fn attempts_have_independent_numbers() {
+    #[test]
+    fn attempts_have_independent_numbers() {
         let mut test = TestContext::new("sync");
-        let mut replies = [Err("offline"), Ok(42)].into_iter();
-        let mut task = move |ctx: TaskContext| {
-            let reply = replies.next().unwrap();
-            async move { reply.map(|value| (ctx.attempt(), value)) }
-        };
-
         let first = test.next_attempt();
-        assert_eq!(task(first.clone()).await, Err("offline"));
-        assert_eq!(task(test.next_attempt()).await, Ok((2, 42)));
+        let second = test.next_attempt();
         assert_eq!(first.attempt(), 1);
+        assert_eq!(second.attempt(), 2);
     }
 }

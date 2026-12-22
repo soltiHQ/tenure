@@ -316,12 +316,19 @@ impl<'a, J: Task, P, B> TaskBuilder<'a, J, P, B> {
 
     /// Resets the failure streak used by policy and backoff after an attempt
     /// runs for at least this duration. By default, stable runs do not reset it.
+    /// A timed-out attempt never does: a hung task also runs for long.
     pub fn reset_after(mut self, duration: Duration) -> Self {
         self.reset_after = Some(duration);
         self
     }
 
-    /// Sets a timeout per attempt. Zero permits one poll.
+    /// Caps the total attempt duration, including time spent cleaning up
+    /// after a stop request. Zero permits one poll.
+    ///
+    /// While stopping, the grace and attempt timers run independently. When
+    /// grace expires first (or both are ready on the same poll), the outcome
+    /// is cancellation. If the attempt times out first, the outcome is a
+    /// timeout failure with the original stop reason, without a retry.
     pub fn timeout(mut self, limit: Duration) -> Self {
         self.limit = Some(limit);
         self

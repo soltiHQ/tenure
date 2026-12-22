@@ -56,11 +56,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, time::Duration};
+    use std::cell::Cell;
 
     use super::*;
-    use crate::AttemptError;
-    use crate::policy::{Attempt, Backoff, Decision, Policy, Restart};
     use crate::test_util::TestContext;
 
     #[tokio::test]
@@ -75,42 +73,6 @@ mod tests {
         let result = tokio::spawn(future).await.unwrap().unwrap();
 
         assert_eq!(result, (String::from("sync"), 1));
-    }
-
-    #[tokio::test]
-    async fn retry_reuses_the_closure_and_creates_future() {
-        #[derive(Debug)]
-        struct ApiError {
-            status: u16,
-        }
-
-        let mut test = TestContext::new("user");
-        let mut replies = [Err(ApiError { status: 503 }), Ok(String::from("Ada"))].into_iter();
-        let mut task = |ctx: TaskContext| {
-            let reply = replies.next().unwrap();
-            async move {
-                tokio::task::yield_now().await;
-                reply.map(|name| (ctx.attempt(), name))
-            }
-        };
-
-        let mut policy = Restart::on_failure()
-            .max_retries(1)
-            .retry_if(|error: &ApiError| error.status == 503);
-        let mut backoff = Backoff::constant(Duration::ZERO);
-
-        let ctx = test.next_attempt();
-        let number = ctx.attempt();
-        let first = task.run(ctx).await.map_err(AttemptError::from);
-        let attempt = Attempt::new(number, 0, Duration::ZERO, &first);
-        let decision = policy.decide(&attempt);
-
-        assert_eq!(decision, Decision::Retry);
-        assert_eq!(decision.delay(&attempt, &mut backoff), Some(Duration::ZERO));
-
-        let second = task.run(test.next_attempt()).await.unwrap();
-        assert_eq!(second, (2, String::from("Ada")));
-        assert!(replies.next().is_none());
     }
 
     #[tokio::test]

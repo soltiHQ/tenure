@@ -59,7 +59,8 @@ async fn only_the_latest_reservation_runs_after_cleanup() {
     let (a, release) = running(&shared).await;
     let b = replace(&shared, &a.control()).unwrap();
     let old = a.control();
-    let task = move |_: TaskContext| ready(Ok::<_, &'static str>(old.is_finished()));
+    let task =
+        move |ctx: TaskContext| ready(Ok::<_, &'static str>((old.is_finished(), ctx.attempt())));
     let c = shared.task(task).replace(b.key(), b.id(), GRACE).unwrap();
 
     assert_ne!(a.id(), b.id());
@@ -82,7 +83,7 @@ async fn only_the_latest_reservation_runs_after_cleanup() {
     assert_eq!(done.id, id);
     assert_eq!(done.attempts, 1);
     assert_eq!(done.stop_reason, None);
-    assert!(done.result.unwrap());
+    assert_eq!(done.result.unwrap(), (true, 1));
 }
 
 #[tokio::test(start_paused = true)]

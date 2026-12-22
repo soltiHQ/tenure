@@ -1,12 +1,8 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
 
 use crate::context::StopSignal;
-use tokio::time::Instant;
-
 use crate::observe::{Change, FinishKind, Journal, KeySnapshot, Phase, Snapshot, Status};
 use crate::state::{KeyState, Replacement, Reservation};
 use crate::{CancelResult, Key, StopReason, SubmissionId, SubmitError};
@@ -14,8 +10,6 @@ use crate::{CancelResult, Key, StopReason, SubmissionId, SubmitError};
 struct Entry<P> {
     state: KeyState<P>,
     token: StopSignal,
-    deadline: Option<Instant>,
-    deadline_wake: Option<Arc<Notify>>,
     attempts: u32,
     phase: Phase,
 }
@@ -36,26 +30,14 @@ pub(crate) enum Effect<P> {
 }
 
 impl<P> Entry<P> {
-    fn tighten(&mut self, grace: Duration) -> bool {
-        let Some(deadline) = Instant::now().checked_add(grace) else {
-            return false;
-        };
-        if self.deadline.is_none_or(|old| deadline < old) {
-            self.deadline = Some(deadline);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn stop(&mut self, grace: Duration) -> Effect<P> {
-        self.token.mark();
-        self.tighten(grace);
+    fn stop(&self, grace: Duration) -> Effect<P> {
+        self.token.stop(grace);
         Effect::Wake(self.token.clone())
     }
 
-    fn pending_signal(&self) -> Option<StopSignal> {
-        (!self.token.is_published()).then(|| self.token.clone())
+    fn tighten(&self, grace: Duration) -> Effect<P> {
+        self.token.tighten(grace);
+        Effect::Wake(self.token.clone())
     }
 
     fn owner(&self, key: &Key) -> Status {
@@ -70,24 +52,6 @@ impl<P> Entry<P> {
             stop_reason,
             phase: self.phase,
             attempts: self.attempts,
-        }
-    }
-}
-
-// Allocate a wake target only for an owner actually waiting on its grace.
-fn tighten<P>(
-    entry: &mut Entry<P>,
-    grace: Duration,
-    wakes: &mut Option<(Arc<Notify>, Vec<Arc<Notify>>)>,
-) {
-    entry.tighten(grace);
-    // The earlier dispatcher may have committed this deadline and been
-    // delayed in another owner's wake callback. Re-notify this owner.
-    if let Some(wake) = &entry.deadline_wake {
-        if let Some((_, rest)) = wakes {
-            rest.push(wake.clone());
-        } else {
-            *wakes = Some((wake.clone(), Vec::new()));
         }
     }
 }
@@ -129,7 +93,6 @@ pub(crate) struct Registry<P> {
     keys: HashMap<Key, Entry<P>>,
     last_id: u64,
     scope: u64,
-    pub(crate) deadline_wakes: Option<(Arc<Notify>, Vec<Arc<Notify>>)>,
     max_keys: Option<usize>,
     closed: bool,
     // Includes retired submissions whose completion is still being published.
@@ -162,7 +125,6 @@ impl<P> Registry<P> {
             .expect("supervisor identity exhausted");
         Self {
             scope,
-            deadline_wakes: None,
             keys: HashMap::new(),
             last_id: 0,
             max_keys,
@@ -213,8 +175,6 @@ impl<P> Registry<P> {
         let entry = self.keys.entry(key.clone()).or_insert_with(|| Entry {
             state: KeyState::Vacant,
             token: StopSignal::new(),
-            deadline: None,
-            deadline_wake: None,
             attempts: 0,
             phase: Phase::Ready,
         });
@@ -225,30 +185,6 @@ impl<P> Registry<P> {
         self.outstanding += 1;
         self.journal.record(|| Change::Updated(entry.owner(key)));
         Ok((id, entry.token.clone()))
-    }
-
-    pub(crate) fn deadline_waiter(&mut self, key: &Key, id: SubmissionId) -> Option<Arc<Notify>> {
-        let entry = self.keys.get_mut(key)?;
-        if matches!(entry.state, KeyState::Stopping { owner, .. } if owner == id)
-            && entry.deadline.is_none_or(|at| at > Instant::now())
-        {
-            Some(
-                entry
-                    .deadline_wake
-                    .get_or_insert_with(|| Arc::new(Notify::new()))
-                    .clone(),
-            )
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn deadline(&self, key: &Key, id: SubmissionId) -> Option<Instant> {
-        let entry = self.keys.get(key)?;
-        match entry.state {
-            KeyState::Stopping { owner, .. } if owner == id => entry.deadline,
-            _ => None,
-        }
     }
 
     pub(crate) fn phase(
@@ -310,20 +246,11 @@ impl<P> Registry<P> {
                 self.journal.record(|| Change::Updated(entry.owner(key)));
                 entry.stop(grace)
             }
-            Replacement::Reserved => {
-                tighten(entry, grace, &mut self.deadline_wakes);
-                // The earlier stop may have committed without signalling yet.
-                entry.pending_signal().map_or(Effect::None, Effect::Wake)
-            }
+            Replacement::Reserved => entry.tighten(grace),
             Replacement::Superseded(old) => {
-                tighten(entry, grace, &mut self.deadline_wakes);
-                remove(
-                    &mut self.journal,
-                    key,
-                    old,
-                    Skipped::Superseded,
-                    entry.pending_signal(),
-                )
+                entry.token.tighten(grace);
+                let owner = Some(entry.token.clone());
+                remove(&mut self.journal, key, old, Skipped::Superseded, owner)
             }
         };
         self.last_id = id.0;
@@ -349,16 +276,13 @@ impl<P> Registry<P> {
                 key,
                 old,
                 Skipped::Cancelled(StopReason::Requested),
-                entry.pending_signal(),
+                None,
             ),
             None if result == CancelResult::Accepted => {
                 self.journal.record(|| Change::Updated(entry.owner(key)));
                 entry.stop(grace)
             }
-            None if result == CancelResult::AlreadyRequested => {
-                tighten(entry, grace, &mut self.deadline_wakes);
-                entry.pending_signal().map_or(Effect::None, Effect::Wake)
-            }
+            None if result == CancelResult::AlreadyRequested => entry.tighten(grace),
             None => Effect::None,
         };
         (result, effect)
@@ -385,8 +309,6 @@ impl<P> Registry<P> {
             }),
         });
         let next = if let Some(job) = release.next {
-            entry.deadline = None;
-            entry.deadline_wake = None;
             entry.token = StopSignal::new();
             entry.phase = Phase::Ready;
             entry.attempts = 0;
@@ -413,18 +335,11 @@ impl<P> Registry<P> {
             let (stop, pending) = entry.state.shutdown();
             if stop {
                 self.journal.record(|| Change::Updated(entry.owner(key)));
-            }
-            if stop {
                 effects.push(entry.stop(grace));
-            } else {
-                if tighten_existing {
-                    tighten(entry, grace, &mut self.deadline_wakes);
-                }
-                // A subscriber may reenter after the registry transition but
-                // before the operation that first requested stop signals it.
-                if let Some(token) = entry.pending_signal() {
-                    effects.push(Effect::Wake(token));
-                }
+            } else if tighten_existing {
+                // This wakes even if the deadline stays: an earlier shutdown may be
+                // held up in another owner's waker and not have come to this one.
+                effects.push(entry.tighten(grace));
             }
             if let Some(old) = pending {
                 effects.push(remove(
@@ -466,6 +381,7 @@ mod tests {
     use Effect::{Removed, Wake};
     use SubmitError::{IdExhausted, KeyBusy, StaleTarget};
     use std::assert_matches;
+    use tokio::time::Instant;
 
     const GRACE: Duration = Duration::from_secs(5);
 
@@ -510,7 +426,7 @@ mod tests {
             .replace(&key, Some(b), Job("C"), Duration::ZERO)
             .unwrap();
         assert_matches!(effect, Removed(Reservation { id, work: Job("B") }, Skipped::Superseded, _) if id == b);
-        assert_eq!(registry.deadline(&key, a), Some(Instant::now()));
+        assert_eq!(wake.deadline(), Some(Instant::now()));
         assert!(registry.phase(&key, a, Phase::Ready).is_break());
         assert!(registry.phase(&key, c, Phase::Ready).is_break());
 

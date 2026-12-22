@@ -2,10 +2,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
 use std::time::Duration;
 
 use tenure::observe::{Change, Snapshot, Status};
@@ -18,17 +14,12 @@ struct Context {
     progress: mpsc::Sender<u32>,
 }
 
-fn instrument<F, Fut>(
-    mut run: F,
-    progress: mpsc::Sender<u32>,
-    count: Arc<AtomicUsize>,
-) -> impl FnMut(TaskContext) -> Fut
+fn instrument<F, Fut>(mut run: F, progress: mpsc::Sender<u32>) -> impl FnMut(TaskContext) -> Fut
 where
     F: FnMut(Context) -> Fut,
     Fut: Future,
 {
     move |task| {
-        count.fetch_add(1, Ordering::Relaxed);
         run(Context {
             task,
             progress: progress.clone(),
@@ -42,38 +33,30 @@ async fn application_middleware_progress_and_a_typed_chain() {
     struct Retry;
     struct User(String);
     let supervisor = Supervisor::new().unwrap();
-    let count = Arc::new(AtomicUsize::new(0));
     let (progress, mut received) = mpsc::channel(2);
-    let mut calls = 0;
+    let mut replies = [Err(Retry), Ok(User("Ada".into()))].into_iter();
     let lookup = instrument(
         move |ctx| {
-            calls += 1;
-            let n = calls;
+            let reply = replies.next().unwrap();
             async move {
                 ctx.progress.send(ctx.task.attempt()).await.unwrap();
-                if n == 1 {
-                    Err(Retry)
-                } else {
-                    Ok(User("Ada".into()))
-                }
+                reply
             }
         },
         progress,
-        count.clone(),
     );
 
-    let user = supervisor
+    let done = supervisor
         .task(lookup)
         .policy(Restart::on_failure().max_retries(1))
         .backoff(Backoff::constant(Duration::ZERO))
         .submit("lookup")
         .unwrap()
-        .await
-        .result
-        .unwrap();
+        .await;
+    assert_eq!(done.attempts, 2);
+    let user = done.result.unwrap();
     assert_eq!(received.recv().await, Some(1));
     assert_eq!(received.recv().await, Some(2));
-    assert_eq!(count.load(Ordering::Relaxed), 2);
 
     let report = supervisor
         .submit("report", move |_: TaskContext| {

@@ -1,10 +1,10 @@
 use std::pin::Pin;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use crate::control::{CompletionGuard, CompletionSignal};
 use tokio::sync::oneshot;
-use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::owner::Exit;
 use crate::supervisor::Shared;
@@ -82,17 +82,18 @@ impl<T, E> Completion<T, E> {
 
 /// Publishes completion after cleanup, even if the handle was dropped.
 pub(crate) struct Publisher<T, E> {
-    // Wake observers before the result receiver, including on early drop.
-    finished: DropGuard,
+    // The result goes first, including on early drop: "finished" must never
+    // promise a result that has not been delivered yet.
     sender: oneshot::Sender<Completion<T, E>>,
+    finished: CompletionGuard,
 }
 
 impl<T, E> Publisher<T, E> {
     pub(crate) fn send(self, done: Completion<T, E>) {
-        drop(self.finished);
         // There is just one receiver. Isolate delivery here, including the
         // destructor of an undeliverable result, without wrapping each poll.
         crate::wake::isolate(|| drop(self.sender.send(done)));
+        drop(self.finished);
     }
 }
 
@@ -124,9 +125,9 @@ impl<T, E> Handle<T, E> {
         shared: Weak<Shared>,
     ) -> (Publisher<T, E>, impl FnOnce(SubmissionId) -> Self) {
         let (sender, receiver) = oneshot::channel();
-        let finished = CancellationToken::new();
+        let finished = Arc::new(CompletionSignal::default());
         let publisher = Publisher {
-            finished: finished.clone().drop_guard(),
+            finished: CompletionGuard(finished.clone()),
             sender,
         };
         let bind = move |id| Self {
@@ -156,9 +157,12 @@ impl<T, E> Handle<T, E> {
         self.control.cancel(grace)
     }
 
-    /// Returns whether this submission has finished.
+    /// Returns whether the result is ready or this handle already yielded it.
+    ///
+    /// Tokio can still yield `Pending` for cooperative scheduling even when
+    /// the result is available. Await the handle to receive it.
     pub fn is_finished(&self) -> bool {
-        self.control.is_finished()
+        !self.receiver.is_empty() || self.control.is_finished()
     }
 }
 
@@ -167,6 +171,9 @@ impl<T, E> Future for Handle<T, E> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let received = ready!(Pin::new(&mut self.receiver).poll(cx));
+        // Mark without waking controls: receiving a value must not run an
+        // arbitrary control waker inline. The publisher owns notification.
+        self.control.finish();
         Poll::Ready(received.unwrap_or_else(|_| {
             Completion::from_execution(self.id(), self.key().clone(), 0, None, Exit::Stopped)
         }))
@@ -176,7 +183,9 @@ impl<T, E> Future for Handle<T, E> {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::sync::Arc;
+    use std::pin::pin;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::task::{Wake, Waker};
 
     use tokio::time::{sleep, timeout};
     use tokio_util::sync::CancellationToken;
@@ -186,136 +195,179 @@ mod tests {
     use CancelResult::{Accepted, AlreadyRequested, Finished};
 
     const SECOND: Duration = Duration::from_secs(1);
+    const ID: SubmissionId = SubmissionId(7, 0);
+    const KEY: &str = "worker";
+
+    fn channel<T, E>() -> (Publisher<T, E>, Handle<T, E>) {
+        let (publisher, bind) = Handle::channel(Key::from(KEY), Weak::new());
+        (publisher, bind(ID))
+    }
+
+    fn success<T>(value: T) -> Completion<T, ()> {
+        Completion::from_execution(ID, Key::from(KEY), 1, None, Exit::Finished(Ok(value)))
+    }
 
     #[tokio::test]
     async fn completion_can_arrive_before_binding_the_id() {
-        let id = SubmissionId(7, 0);
-        let key = Key::from("worker");
-        let (publisher, bind) = Handle::<u32, ()>::channel(key.clone(), Weak::new());
-        let done = Completion::from_execution(id, key.clone(), 1, None, Exit::Finished(Ok(42)));
-        publisher.send(done);
+        let (publisher, bind) = Handle::channel(Key::from(KEY), Weak::new());
+        publisher.send(success(42));
 
-        let handle = bind(id);
+        let handle = bind(ID);
         assert!(handle.is_finished());
-        assert_eq!(handle.id(), id);
-        assert_eq!(handle.key(), &key);
+        assert_eq!(handle.id(), ID);
+        assert_eq!(handle.key().as_str(), KEY);
         assert_eq!(handle.await.result.unwrap(), 42);
     }
 
-    #[test]
-    fn shutdown_keeps_the_value_or_the_original_error() {
+    #[tokio::test]
+    async fn losing_a_select_preserves_the_shutdown_value_or_error() {
         #[derive(Debug)]
         struct Saved(u64);
         #[derive(Debug)]
         struct FlushError(u16);
 
-        let finish = |result: Result<Saved, FlushError>| {
-            Completion::from_execution(
-                SubmissionId(7, 0),
-                Key::from("worker"),
+        for result in [Ok(Saved(42)), Err(FlushError(503))] {
+            let (publisher, mut handle) = channel();
+            tokio::select! {
+                biased;
+                _ = &mut handle => panic!("completed before publication"),
+                () = std::future::ready(()) => {}
+            }
+
+            let saved = result.is_ok();
+            publisher.send(Completion::from_execution(
+                ID,
+                Key::from(KEY),
                 2,
                 Some(StopReason::Shutdown),
                 Exit::Finished(result.map_err(AttemptError::from)),
-            )
-        };
-
-        let done = finish(Ok(Saved(42)));
-        assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
-        assert_matches!(done.result, Ok(Saved(42)));
-
-        let done = finish(Err(FlushError(503)));
-        assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
-        assert_matches!(
-            done.result,
-            Err(TaskError::Failed {
-                attempts: 2,
-                error: AttemptError::Task {
-                    error: FlushError(503)
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn interruption_only_reports_a_known_stop_reason() {
-        let finish = |reason| {
-            Completion::<(), ()>::from_execution(
-                SubmissionId(8, 0),
-                Key::from("worker"),
-                1,
-                reason,
-                Exit::Stopped,
-            )
-        };
-
-        let stopped = finish(Some(StopReason::Requested));
-        assert_matches!(
-            stopped.result,
-            Err(TaskError::Cancelled {
-                reason: StopReason::Requested
-            })
-        );
-
-        let lost = finish(None);
-        assert_eq!(lost.stop_reason, None);
-        assert_matches!(lost.result, Err(TaskError::Interrupted));
-    }
-
-    #[tokio::test]
-    async fn losing_a_select_keeps_the_result_available() {
-        #[derive(Debug)]
-        struct Saved(u64);
-
-        let id = SubmissionId(9, 0);
-        let key = Key::from("worker");
-        let (sender, bind) = Handle::<Saved, ()>::channel(key.clone(), Weak::new());
-        let mut handle = bind(id);
-
-        tokio::select! {
-            biased;
-            _ = &mut handle => panic!("completed before publication"),
-            () = std::future::ready(()) => {}
+            ));
+            let done = handle.await;
+            assert_eq!(done.attempts, 2);
+            assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
+            if saved {
+                assert_matches!(done.result, Ok(Saved(42)));
+            } else {
+                assert_matches!(
+                    done.result,
+                    Err(TaskError::Failed {
+                        attempts: 2,
+                        error: AttemptError::Task {
+                            error: FlushError(503)
+                        },
+                    })
+                );
+            }
         }
-
-        let done = Completion::from_execution(
-            id,
-            key,
-            2,
-            Some(StopReason::Shutdown),
-            Exit::Finished(Ok(Saved(42))),
-        );
-        sender.send(done);
-        let done = handle.await;
-
-        assert_eq!(done.attempts, 2);
-        assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
-        assert_matches!(done.result, Ok(Saved(42)));
     }
 
     #[tokio::test]
     async fn losing_the_sender_before_admission_reports_interruption() {
-        let (sender, bind) = Handle::<(), ()>::channel(Key::from("worker"), Weak::new());
-        let handle = bind(SubmissionId(10, 0));
-        let id = handle.id();
-        let key = handle.key().clone();
+        let (sender, handle) = channel::<(), ()>();
         let control = handle.control();
         drop(sender);
         timeout(SECOND, control.wait()).await.unwrap();
 
         let done = handle.await;
-        assert_eq!(done.id, id);
-        assert_eq!(done.key, key);
+        assert_eq!(done.id, ID);
+        assert_eq!(done.key.as_str(), KEY);
         assert_eq!(done.attempts, 0);
         assert_eq!(done.stop_reason, None);
         assert_matches!(done.result, Err(TaskError::Interrupted));
     }
 
+    /// Runs a check at the very moment a waiter is woken.
+    struct OnWake<F>(F);
+
+    impl<F: Fn() + Send + Sync + 'static> Wake for OnWake<F> {
+        fn wake(self: Arc<Self>) {
+            (self.0)();
+        }
+    }
+
+    fn poll_handle(handle: &mut Handle<u32, ()>, waker: &Waker) -> Poll<Completion<u32, ()>> {
+        Pin::new(handle).poll(&mut Context::from_waker(waker))
+    }
+
+    #[test]
+    fn finished_means_the_result_is_ready() {
+        for lost in [false, true] {
+            let (publisher, handle) = channel();
+            let control = handle.control();
+            let handle = Mutex::new(handle);
+            let (seen, checks) = mpsc::channel();
+            let waker = Waker::from(Arc::new(OnWake(move || {
+                let mut handle = handle.lock().unwrap();
+                let finished = handle.is_finished();
+                let received = poll_handle(&mut handle, Waker::noop()).is_ready();
+                seen.send((finished, received)).unwrap();
+            })));
+            let mut wait = pin!(control.wait());
+            let mut cx = Context::from_waker(&waker);
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+            if lost {
+                drop(publisher);
+            } else {
+                publisher.send(success(42));
+            }
+            assert_eq!(checks.try_recv(), Ok((true, true)), "lost: {lost}");
+        }
+    }
+
+    #[test]
+    fn a_received_result_means_finished() {
+        let (publisher, handle) = channel();
+        let control = handle.control();
+        let handle = Arc::new(Mutex::new(handle));
+        let (seen, checks) = mpsc::channel();
+        let taken = handle.clone();
+        let waker = Waker::from(Arc::new(OnWake(move || {
+            let received = poll_handle(&mut taken.lock().unwrap(), Waker::noop()).is_ready();
+            seen.send((received, control.is_finished())).unwrap();
+        })));
+        assert!(poll_handle(&mut handle.lock().unwrap(), &waker).is_pending());
+
+        publisher.send(success(42));
+        assert_eq!(checks.try_recv(), Ok((true, true)));
+    }
+
+    #[test]
+    fn receiving_ready_value_does_not_run_a_control_waker_inline() {
+        let (publisher, mut handle) = channel();
+        let control = handle.control();
+        let (entered, wake_entered) = mpsc::channel();
+        let (resume, wait_resume) = mpsc::channel();
+        let wait_resume = Mutex::new(wait_resume);
+        let handle_waker = Waker::from(Arc::new(OnWake(move || {
+            entered.send(()).unwrap();
+            wait_resume.lock().unwrap().recv_timeout(SECOND).unwrap();
+        })));
+        assert!(poll_handle(&mut handle, &handle_waker).is_pending());
+
+        let (control_woke, observed) = mpsc::channel();
+        let control_waker = Waker::from(Arc::new(OnWake(move || control_woke.send(()).unwrap())));
+        let mut waiter = pin!(control.wait());
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(&control_waker))
+                .is_pending()
+        );
+        let send = std::thread::spawn(move || publisher.send(success(42)));
+        wake_entered.recv_timeout(SECOND).unwrap();
+        assert!(handle.is_finished());
+        assert!(poll_handle(&mut handle, Waker::noop()).is_ready());
+        assert!(control.is_finished());
+        assert!(observed.try_recv().is_err());
+        resume.send(()).unwrap();
+        send.join().unwrap();
+        observed.recv_timeout(SECOND).unwrap();
+    }
+
     #[tokio::test]
     async fn dropping_the_handle_leaves_the_producer_running() {
-        let id = SubmissionId(11, 0);
-        let key = Key::from("worker");
-        let (sender, bind) = Handle::<_, ()>::channel(key.clone(), Weak::new());
-        let handle = bind(id);
+        let (sender, handle) = channel();
         let control = handle.control();
         drop(handle);
 
@@ -328,8 +380,7 @@ mod tests {
                 }
                 panic!("undelivered result");
             });
-            let done = Completion::from_execution(id, key, 1, None, Exit::Finished(Ok(value)));
-            sender.send(done);
+            sender.send(success(value));
         });
 
         timeout(SECOND, control.wait()).await.unwrap();

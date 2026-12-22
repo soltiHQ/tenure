@@ -1,3 +1,6 @@
+mod common;
+
+use common::{idle, park, stuck};
 use std::assert_matches;
 use std::future::{pending, ready};
 use std::time::Duration;
@@ -8,35 +11,25 @@ use tenure::{
     AttemptError, CancelResult, Config, ConfigError, StopReason, SubmitError, Supervisor,
     TaskContext, TaskError,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc::unbounded_channel};
 use tokio::time::{Instant, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
 
-async fn idle(_: TaskContext) -> Result<(), ()> {
-    pending().await
-}
-
 #[test]
 fn invalid_settings_fail_before_runtime_lookup() {
+    use ConfigError::{InvalidConcurrency, InvalidEventCapacity, InvalidKeyLimit, NoRuntime};
+
+    let cfg = Config::default();
     for (config, error) in [
+        (cfg.with_max_keys(0), InvalidKeyLimit),
+        (cfg.with_event_capacity(0), InvalidEventCapacity),
+        (cfg.with_max_concurrent_attempts(0), InvalidConcurrency),
         (
-            Config::default().with_max_keys(0),
-            ConfigError::InvalidKeyLimit,
+            cfg.with_max_concurrent_attempts(usize::MAX),
+            InvalidConcurrency,
         ),
-        (
-            Config::default().with_event_capacity(0),
-            ConfigError::InvalidEventCapacity,
-        ),
-        (
-            Config::default().with_max_concurrent_attempts(0),
-            ConfigError::InvalidConcurrency,
-        ),
-        (
-            Config::default().with_max_concurrent_attempts(usize::MAX),
-            ConfigError::InvalidConcurrency,
-        ),
-        (Config::default(), ConfigError::NoRuntime),
+        (cfg, NoRuntime),
     ] {
         assert_eq!(Supervisor::with_config(config).unwrap_err(), error);
     }
@@ -83,7 +76,7 @@ async fn one_attempt_by_default_and_typed_retry_filter() {
 #[tokio::test(start_paused = true)]
 async fn contexts_keep_their_attempt_number_and_share_one_stop_signal() {
     let s = Supervisor::new().unwrap();
-    let (tx, mut contexts) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut contexts) = unbounded_channel();
     let job = s
         .task(move |ctx: TaskContext| {
             tx.send(ctx.clone()).unwrap();
@@ -190,21 +183,25 @@ async fn backoff_keeps_the_key_but_releases_the_only_permit() {
     assert_eq!(done.stop_reason, Some(StopReason::Shutdown));
 }
 
-#[tokio::test(start_paused = true)]
-async fn cancellation_interrupts_admission_and_timeout_only_counts_execution() {
-    let s = Supervisor::with_config(Config::default().with_max_concurrent_attempts(1)).unwrap();
-    let started = std::sync::Arc::new(Notify::new());
-    let ready_signal = started.clone();
-    let owner = s
-        .submit("occupy", move |ctx: TaskContext| {
-            ready_signal.notify_one();
+async fn cooperative(s: &Supervisor, key: &str) -> tenure::Handle<u32, ()> {
+    let (tx, mut started) = unbounded_channel();
+    let job = s
+        .submit(key, move |ctx: TaskContext| {
+            tx.send(()).unwrap();
             async move {
                 ctx.cancelled().await;
-                Ok::<_, ()>(())
+                Ok(42)
             }
         })
         .unwrap();
-    started.notified().await;
+    started.recv().await.unwrap();
+    job
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_admission_and_timeout_only_counts_execution() {
+    let s = Supervisor::with_config(Config::default().with_max_concurrent_attempts(1)).unwrap();
+    let owner = cooperative(&s, "occupy").await;
     let queued = s.submit("queued", idle).unwrap();
     let other = s
         .task(|ctx: TaskContext| ready(Ok::<_, ()>(ctx.attempt())))
@@ -346,7 +343,9 @@ async fn shutdown_waits_for_publication_even_after_the_last_key_leaves() {
     assert!(!b.is_finished());
     // A detached reservation is no longer addressable, even during cleanup.
     assert_eq!(b.cancel(Duration::ZERO), CancelResult::Finished);
-    assert!(timeout(SECOND, b.control().wait()).await.is_err());
+    let control = b.control();
+    let wait = park(control.wait(), std::task::Waker::noop().clone());
+    assert!(timeout(SECOND, wait).await.is_err());
 
     release.send(()).unwrap();
     assert_eq!(caller.join().unwrap(), CancelResult::Accepted);
@@ -450,8 +449,7 @@ async fn foreign_ids_cannot_target_equal_keys_and_current_replace_is_atomic() {
 #[tokio::test(start_paused = true)]
 async fn stable_failure_resets_retry_budget_and_delay() {
     let s = Supervisor::new().unwrap();
-    let streaks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = streaks.clone();
+    let (seen, streaks) = std::sync::mpsc::channel();
     let job = s
         .task(|ctx: TaskContext| async move {
             if ctx.attempt() == 2 {
@@ -461,41 +459,48 @@ async fn stable_failure_resets_retry_budget_and_delay() {
         })
         .policy(Restart::on_failure().max_retries(1))
         .backoff(move |failures| {
-            seen.lock().unwrap().push(failures);
+            seen.send(failures).unwrap();
             Duration::ZERO
         })
         .reset_after(SECOND)
         .submit("retry")
         .unwrap();
     assert_eq!(job.await.result.unwrap(), 42);
-    assert_eq!(*streaks.lock().unwrap(), [0, 0]);
+    assert_eq!(streaks.try_iter().collect::<Vec<_>>(), [0, 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hung_attempts_use_up_retries_despite_reset_after() {
+    let s = Supervisor::new().unwrap();
+    let job = s
+        .task(idle)
+        .policy(Restart::on_failure().max_retries(2))
+        .timeout(SECOND)
+        .reset_after(SECOND / 2)
+        .submit("hung")
+        .unwrap();
+    let done = timeout(60 * SECOND, job)
+        .await
+        .expect("the retry limit ends the job");
+    assert_eq!(done.attempts, 3);
+    assert_matches!(
+        done.result,
+        Err(TaskError::Failed {
+            error: AttemptError::Timeout { .. },
+            ..
+        })
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_signals_every_owner_before_dropping_a_reservation() {
     let s = Supervisor::new().unwrap();
-    let (tx_a, rx_a) = tokio::sync::oneshot::channel();
-    let (tx_b, rx_b) = tokio::sync::oneshot::channel();
-    let owner = move |ctx: TaskContext| {
-        let _ = tx_a.send(ctx.clone());
-        idle(ctx)
-    };
-    let peer = move |ctx: TaskContext| {
-        let _ = tx_b.send(ctx.clone());
-        idle(ctx)
-    };
-    // A one-shot sender makes the closure FnOnce; adapt via the task's mutable state.
-    let (mut owner, mut peer) = (Some(owner), Some(peer));
-    let a = s
-        .submit("a", move |ctx| owner.take().unwrap()(ctx))
-        .unwrap();
-    let b = s.submit("b", move |ctx| peer.take().unwrap()(ctx)).unwrap();
-    let (a_ctx, b_ctx) = (rx_a.await.unwrap(), rx_b.await.unwrap());
-    let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = checked.clone();
-    let guard = std::mem::DropGuard::new((), move |()| {
-        use std::sync::atomic::Ordering::Relaxed;
-        flag.store(a_ctx.is_cancelled() && b_ctx.is_cancelled(), Relaxed);
+    let (a, a_ctx) = stuck(&s, "a").await;
+    let (b, b_ctx) = stuck(&s, "b").await;
+    let (tx, checked) = tokio::sync::oneshot::channel();
+    let guard = std::mem::DropGuard::new(tx, move |tx| {
+        tx.send(a_ctx.is_cancelled() && b_ctx.is_cancelled())
+            .unwrap();
     });
     let reserved = s
         .replace(a.key(), a.id(), Duration::MAX, move |_: TaskContext| {
@@ -504,7 +509,7 @@ async fn shutdown_signals_every_owner_before_dropping_a_reservation() {
         })
         .unwrap();
     s.shutdown(Duration::ZERO).await;
-    assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(checked.await.unwrap());
     assert_eq!(a.await.stop_reason, Some(StopReason::Replaced));
     assert_eq!(b.await.stop_reason, Some(StopReason::Shutdown));
     assert_eq!(reserved.await.stop_reason, Some(StopReason::Shutdown));
@@ -514,19 +519,7 @@ async fn shutdown_signals_every_owner_before_dropping_a_reservation() {
 async fn cooperative_result_is_observed_deciding_while_stopping() {
     let s = Supervisor::new().unwrap();
     let (_, mut events) = s.subscribe();
-    let started = std::sync::Arc::new(Notify::new());
-    let signal = started.clone();
-    let task = s
-        .submit("cooperative", move |ctx: TaskContext| {
-            let signal = signal.clone();
-            async move {
-                signal.notify_one();
-                ctx.cancelled().await;
-                Ok::<_, ()>(42)
-            }
-        })
-        .unwrap();
-    started.notified().await;
+    let task = cooperative(&s, "cooperative").await;
     assert_eq!(task.cancel(SECOND), CancelResult::Accepted);
     assert_eq!(task.await.result.unwrap(), 42);
     s.shutdown(SECOND).await;
@@ -539,4 +532,41 @@ async fn cooperative_result_is_observed_deciding_while_stopping() {
         });
     }
     assert!(found);
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_stop_keeps_the_attempt_cap_without_retrying() {
+    for (grace, expect_timeout) in [(3 * SECOND, true), (SECOND, false)] {
+        let s = Supervisor::new().unwrap();
+        let (signal, mut started) = unbounded_channel();
+        let task = s
+            .task(move |ctx: TaskContext| {
+                signal.send(()).unwrap();
+                async move {
+                    ctx.cancelled().await;
+                    pending::<Result<(), ()>>().await
+                }
+            })
+            .policy(Restart::on_failure().max_retries(3))
+            .timeout(2 * SECOND)
+            .submit("capped")
+            .unwrap();
+        started.recv().await.unwrap();
+        tokio::time::advance(SECOND).await;
+        assert_eq!(task.cancel(grace), CancelResult::Accepted);
+        let done = task.await;
+        assert_eq!(done.stop_reason, Some(StopReason::Requested));
+        assert_eq!(done.attempts, 1);
+        if expect_timeout {
+            assert_matches!(
+                done.result,
+                Err(TaskError::Failed {
+                    error: AttemptError::Timeout { .. },
+                    ..
+                })
+            );
+        } else {
+            assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
+        }
+    }
 }
