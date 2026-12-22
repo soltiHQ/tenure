@@ -18,7 +18,8 @@ use thiserror::Error;
 /// ```
 pub trait RetryDelay {
     /// Receives the number of previous consecutive failures, or zero if the
-    /// current attempt reached the configured stable-run reset threshold.
+    /// current attempt reached the configured stable-run reset threshold
+    /// without timing out.
     fn delay(&mut self, retry: u32) -> Duration;
 }
 
@@ -163,33 +164,24 @@ impl RetryDelay for Backoff {
 mod tests {
     use super::*;
     use crate::AttemptError;
-    use crate::policy::{Attempt, Decision, Policy, Restart};
+    use crate::policy::{Attempt, Decision};
 
     #[test]
     fn only_retry_calls_the_strategy() {
         let ms = Duration::from_millis;
+        let error = Err::<(), _>(AttemptError::from("offline"));
+        let attempt = Attempt::new(7, 2, ms(5), &error);
         let mut seen = Vec::new();
         let mut backoff = |retry| {
             seen.push(retry);
             ms(25)
         };
 
-        let mut policy = Restart::always(ms(500)).max_retries(2);
-        let error = Err::<(), _>(AttemptError::from("offline"));
-        let success = Ok(());
-        for (number, previous, result, expected) in [
-            (7, 0, &error, Some(ms(25))),
-            (8, 1, &error, Some(ms(25))),
-            (9, 2, &success, Some(ms(500))),
-            (10, 0, &error, Some(ms(25))),
-            (11, 1, &error, Some(ms(25))),
-            (12, 2, &error, None),
-        ] {
-            let attempt = Attempt::new(number, previous, ms(5), result);
-            let decision = policy.decide(&attempt);
-            assert_eq!(decision.delay(&attempt, &mut backoff), expected);
-        }
-        assert_eq!(seen, [0, 1, 0, 1]);
+        assert_eq!(Decision::Retry.delay(&attempt, &mut backoff), Some(ms(25)));
+        let after = Decision::After(ms(500));
+        assert_eq!(after.delay(&attempt, &mut backoff), Some(ms(500)));
+        assert_eq!(Decision::Finish.delay(&attempt, &mut backoff), None);
+        assert_eq!(seen, [2]);
     }
 
     #[test]

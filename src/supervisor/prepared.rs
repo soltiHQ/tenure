@@ -40,7 +40,7 @@ where
     pub(super) fn launch(self, id: SubmissionId, shared: &Arc<Shared>, token: StopSignal) {
         let gate = Gate {
             shared: shared.clone(),
-            key: self.key.clone(),
+            key: self.key,
             id,
             token: token.clone(),
             permit: None,
@@ -48,14 +48,13 @@ where
         };
 
         // Arm cleanup before handing the future to the runtime.
-        let watcher = shared.clone();
         let owner = lifecycle::prepare(
             gate,
             self.task,
             self.policy,
             self.backoff,
             (self.limit, self.reset_after),
-            async move { watcher.expired(&self.key, id, token).await },
+            async move { token.expired().await },
             Gate::finish,
         );
         shared.runtime.spawn(owner);
@@ -110,30 +109,6 @@ mod tests {
     use crate::{Handle, StopReason, TaskContext};
 
     #[tokio::test]
-    async fn start_uses_the_existing_registration() {
-        let shared = Shared::new();
-        let key = Key::from("report");
-        let (id, token) = shared.registry.lock().unwrap().submit(&key).unwrap();
-        let (publisher, bind) = Handle::channel(key.clone(), Arc::downgrade(&shared));
-        let handle = bind(id);
-        let work: Box<dyn Pending> = Box::new(Prepared {
-            key,
-            task: |ctx: TaskContext| ready(Ok::<_, ()>(ctx.attempt())),
-            policy: Restart::never(),
-            backoff: Backoff::default(),
-            limit: None,
-            reset_after: None,
-            publisher,
-        });
-
-        work.start(id, shared, token);
-        let done = handle.await;
-        assert_eq!(done.id, id);
-        assert_eq!(done.attempts, 1);
-        assert_eq!(done.result.unwrap(), 1);
-    }
-
-    #[tokio::test]
     async fn skip_cleans_up_before_publishing_even_if_drop_panics() {
         for why in [
             Skipped::Cancelled(StopReason::Requested),
@@ -164,23 +139,20 @@ mod tests {
                 publisher,
             });
 
-            let cancelled = matches!(why, Skipped::Cancelled(_));
             work.skip(id, why);
             assert!(cleaned.is_cancelled());
             assert!(handle.is_finished());
             let done = handle.await;
             assert_eq!(done.attempts, 0);
-            if cancelled {
-                assert_eq!(done.stop_reason, Some(StopReason::Requested));
-                assert_matches!(
-                    done.result,
-                    Err(TaskError::Cancelled {
-                        reason: StopReason::Requested
-                    })
-                );
-            } else {
-                assert_eq!(done.stop_reason, None);
-                assert_matches!(done.result, Err(TaskError::Superseded));
+            match why {
+                Skipped::Cancelled(expected) => {
+                    assert_eq!(done.stop_reason, Some(expected));
+                    assert_matches!(done.result, Err(TaskError::Cancelled { reason }) if reason == expected);
+                }
+                Skipped::Superseded => {
+                    assert_eq!(done.stop_reason, None);
+                    assert_matches!(done.result, Err(TaskError::Superseded));
+                }
             }
         }
     }

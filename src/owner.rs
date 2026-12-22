@@ -50,7 +50,9 @@ pub(crate) async fn run<J: Task>(
         let result = DropGuard::new(result, drop_safely);
 
         let elapsed = started.elapsed();
-        if reset_after.is_some_and(|span| elapsed >= span) {
+        // A hung attempt also runs for long; it must still use up the retry limit.
+        let timed_out = matches!(*result, Err(AttemptError::Timeout { .. }));
+        if !timed_out && reset_after.is_some_and(|span| elapsed >= span) {
             failures = 0;
         }
         let next = {

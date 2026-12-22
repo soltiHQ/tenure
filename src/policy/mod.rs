@@ -17,7 +17,8 @@ pub struct Attempt<'a, T, E> {
     /// Attempt number, starting at one.
     pub number: u32,
     /// Consecutive failures immediately before this attempt, or zero if this
-    /// attempt reached the configured stable-run reset threshold.
+    /// attempt reached the configured stable-run reset threshold without
+    /// timing out.
     pub previous_failures: u32,
     /// Time spent executing this attempt.
     pub elapsed: Duration,

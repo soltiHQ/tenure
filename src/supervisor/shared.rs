@@ -1,12 +1,8 @@
-use std::future::poll_fn;
-use std::pin::pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use crate::context::StopSignal;
 use tokio::sync::{Notify, Semaphore};
-use tokio::time::{Instant, sleep_until};
 
 use super::{TaskBuilder, prepared::Pending};
 use crate::observe::{Event, Events, RecvError, Revision, Snapshot};
@@ -17,10 +13,10 @@ use crate::{CancelResult, Config, Key, SubmissionId, SubmitError, Task};
 type Work = Box<dyn Pending>;
 
 impl Effect<Work> {
-    fn publish(&self) {
+    fn signal(&self) -> Option<&StopSignal> {
         match self {
-            Self::Wake(token) | Self::Removed(_, _, Some(token)) => token.publish(),
-            _ => {}
+            Self::Wake(token) | Self::Removed(_, _, Some(token)) => Some(token),
+            _ => None,
         }
     }
 
@@ -30,6 +26,13 @@ impl Effect<Work> {
             shared.published();
         }
     }
+}
+
+// Every owner learns of its stop before the first public waker runs.
+fn wake(effects: &[Effect<Work>]) {
+    let signals = || effects.iter().filter_map(Effect::signal);
+    signals().for_each(StopSignal::wake_owner);
+    signals().for_each(StopSignal::wake_public);
 }
 
 pub(crate) struct Shared {
@@ -73,21 +76,15 @@ impl Shared {
         change: impl FnOnce(&mut Registry<Work>) -> T,
         signal: impl FnOnce(&T),
     ) -> T {
-        let (result, notify, deadlines) = {
+        let (result, notify) = {
             let mut registry = self.registry.lock().unwrap();
             let result = change(&mut registry);
             let notify = registry.journal.commit();
-            (result, notify, registry.deadline_wakes.take())
+            (result, notify)
         };
         // Flags were set under the lock. Deliver wakes before exposing the
         // committed operation to potentially reentrant observer callbacks.
         signal(&result);
-        if let Some((first, rest)) = deadlines {
-            first.notify_one();
-            for wake in rest {
-                wake.notify_one();
-            }
-        }
         // LOCK: waking a subscriber can synchronously reenter the supervisor.
         if notify {
             self.changed.notify_waiters();
@@ -138,7 +135,7 @@ impl Shared {
     pub(crate) fn close(&self, grace: Duration, tighten: bool) {
         let effects = self.update_signalled(
             |registry| registry.close(grace, tighten),
-            |effects| effects.iter().for_each(Effect::publish),
+            |effects| wake(effects),
         );
         for effect in effects {
             effect.dispose(self);
@@ -178,7 +175,7 @@ impl Shared {
             |registry| registry.replace(key, target, work, grace),
             |result| {
                 if let Ok((_, effect)) = result {
-                    effect.publish();
+                    wake(std::slice::from_ref(effect));
                 }
             },
         );
@@ -193,46 +190,10 @@ impl Shared {
     pub(crate) fn cancel(&self, key: &Key, id: SubmissionId, grace: Duration) -> CancelResult {
         let (result, effect) = self.update_signalled(
             |registry| registry.cancel(key, id, grace),
-            |(_, effect)| effect.publish(),
+            |(_, effect)| wake(std::slice::from_ref(effect)),
         );
         effect.dispose(self);
         result
-    }
-
-    pub(super) async fn expired(&self, key: &Key, id: SubmissionId, token: StopSignal) {
-        token.cancelled().await;
-        let Some(wake) = self.registry.lock().unwrap().deadline_waiter(key, id) else {
-            return;
-        };
-        Box::pin(self.wait_deadline(key, id, wake)).await;
-    }
-
-    async fn wait_deadline(&self, key: &Key, id: SubmissionId, wake: Arc<Notify>) {
-        let mut changed = pin!(wake.notified());
-        let mut timer = pin!(sleep_until(Instant::now()));
-        poll_fn(|cx| {
-            loop {
-                // An unrelated owner/user wake may reach us before the
-                // committed deadline change has been dispatched.
-                let deadline = self.registry.lock().unwrap().deadline(key, id);
-                if let Some(at) = deadline {
-                    if Instant::now() >= at {
-                        return Poll::Ready(());
-                    }
-                    if timer.deadline() != at {
-                        timer.as_mut().reset(at);
-                    }
-                    if timer.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(());
-                    }
-                }
-                if changed.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                changed.set(wake.notified());
-            }
-        })
-        .await;
     }
 }
 
@@ -240,7 +201,7 @@ impl Shared {
 mod tests {
     use std::assert_matches;
     use std::future::{pending, ready};
-    use tokio::time::{advance, timeout};
+    use tokio::time::{Instant, advance, timeout};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -339,9 +300,7 @@ mod tests {
             .cancel(&key, handle.id(), SECOND);
         assert_eq!(result, Accepted);
         let done = handle.await;
-        assert!(
-            matches!(effect, Effect::Wake(token) if token.is_cancelled() && !token.is_published())
-        );
+        assert!(matches!(effect, Effect::Wake(token) if token.is_cancelled()));
         assert_eq!(done.attempts, 0);
         assert_matches!(done.result, Err(TaskError::Cancelled { .. }));
     }

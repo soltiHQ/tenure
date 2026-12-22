@@ -29,9 +29,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 fastrand   = "2.5.0"
 thiserror  = "2.0.21"
 tokio      = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
-tokio-util = "0.7.20"
 
 [dev-dependencies]
+tokio-util = "0.7.20"
 tokio = { version = "1.54.1", features = ["test-util", "rt-multi-thread"] }
 
 [lints.rust]

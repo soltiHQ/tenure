@@ -1,17 +1,16 @@
+mod common;
+
+use common::{idle, park, stuck};
 use std::assert_matches;
-use std::future::{pending, ready};
+use std::future::ready;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::Wake;
 use std::time::Duration;
 
 use tenure::observe::{AttemptResult, Change, FinishKind, Phase, RecvError};
 use tenure::policy::{Attempt, Backoff, Decision};
 use tenure::{Config, StopReason, SubmitError, Supervisor, TaskContext, TaskError};
 use tokio::time::timeout;
-
-async fn idle(_: TaskContext) -> Result<(), ()> {
-    pending().await
-}
 
 #[tokio::test(start_paused = true)]
 async fn admission_counts_agree_across_retries_and_terminal_events() {
@@ -189,14 +188,7 @@ async fn shutdown_waiters_wake_on_drain_even_with_active_observers() {
         events.recv().await.unwrap();
     }
     let observer = Arc::new(Reenter(s.clone(), false.into()));
-    let waker = Waker::from(observer.clone());
-    let mut shutdown = std::pin::pin!(s.shutdown(Duration::from_secs(10)));
-    assert!(
-        shutdown
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    let shutdown = park(s.shutdown(Duration::from_secs(10)), observer.clone());
     first.await.result.unwrap();
     assert!(s.snapshot().closed);
     assert!(!observer.1.load(Ordering::Acquire));
@@ -226,13 +218,8 @@ async fn observer_wakes_outside_the_lock_and_recv_is_cancel_safe() {
     let s = Supervisor::new().unwrap();
     let (_, mut events) = s.subscribe();
     let observer = Arc::new(Reenter(s.clone(), false.into()));
-    let waker = Waker::from(observer.clone());
     {
-        let mut read = std::pin::pin!(events.recv());
-        assert_matches!(
-            read.as_mut().poll(&mut Context::from_waker(&waker)),
-            Poll::Pending
-        );
+        let _read = park(events.recv(), observer.clone());
         let _handle = s.submit("worker", idle).unwrap();
         assert!(observer.1.load(std::sync::atomic::Ordering::Acquire));
     }
@@ -255,19 +242,9 @@ async fn a_panicking_observer_waker_cannot_strand_a_new_owner() {
     let (_, mut events) = s.subscribe();
     let (_, mut peer) = s.subscribe();
     let observer = Arc::new(Reenter(s.clone(), false.into()));
-    let peer_waker = Waker::from(observer.clone());
-    let waker = Waker::from(Arc::new(Broken));
     let handle = {
-        let mut read = std::pin::pin!(events.recv());
-        assert_matches!(
-            read.as_mut().poll(&mut Context::from_waker(&waker)),
-            Poll::Pending
-        );
-        let mut another = std::pin::pin!(peer.recv());
-        assert_matches!(
-            another.as_mut().poll(&mut Context::from_waker(&peer_waker)),
-            Poll::Pending
-        );
+        let _read = park(events.recv(), Arc::new(Broken));
+        let _another = park(peer.recv(), observer.clone());
         s.submit("job", |_: TaskContext| ready(Ok::<_, ()>(42)))
             .unwrap()
     };
@@ -290,12 +267,10 @@ async fn panicking_completion_waiters_cannot_interrupt_handoff() {
         let mut a = s.submit("a", idle).unwrap();
         let control = a.control();
         let mut wait = std::pin::pin!(control.wait());
-        let waker = Waker::from(Arc::new(Broken));
-        let mut cx = Context::from_waker(&waker);
         if poll_handle {
-            assert!(std::pin::Pin::new(&mut a).poll(&mut cx).is_pending());
+            drop(park(&mut a, Arc::new(Broken)));
         } else {
-            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            drop(park(&mut wait, Arc::new(Broken)));
         }
         let b = s
             .replace(a.key(), a.id(), Duration::ZERO, |_: TaskContext| {
@@ -314,21 +289,8 @@ async fn panicking_completion_waiters_cannot_interrupt_handoff() {
 #[tokio::test(start_paused = true)]
 async fn a_panicking_cancellation_waiter_cannot_interrupt_shutdown() {
     let s = Supervisor::new().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let active = s
-        .submit("a", move |ctx: TaskContext| {
-            tx.send(ctx).unwrap();
-            pending::<Result<(), ()>>()
-        })
-        .unwrap();
-    let ctx = rx.recv().await.unwrap();
-    let mut wait = std::pin::pin!(ctx.cancelled());
-    let waker = Waker::from(Arc::new(Broken));
-    assert!(
-        wait.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    let (active, ctx) = stuck(&s, "a").await;
+    let _wait = park(ctx.cancelled(), Arc::new(Broken));
 
     let b = s.submit("b", idle).unwrap();
     let c = s.replace(b.key(), b.id(), Duration::ZERO, idle).unwrap();
@@ -346,12 +308,7 @@ async fn displacing_a_reservation_survives_a_panicking_result_waker() {
     let s = Supervisor::new().unwrap();
     let a = s.submit("a", idle).unwrap();
     let mut b = s.replace(a.key(), a.id(), Duration::ZERO, idle).unwrap();
-    let waker = Waker::from(Arc::new(Broken));
-    assert!(
-        std::pin::Pin::new(&mut b)
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    drop(park(&mut b, Arc::new(Broken)));
     let c = s
         .replace(b.key(), b.id(), Duration::ZERO, |_: TaskContext| {
             ready(Ok::<_, ()>(42))

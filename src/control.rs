@@ -1,8 +1,31 @@
 use std::fmt;
-use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
-use tokio_util::sync::CancellationToken;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+pub(crate) struct CompletionSignal {
+    ready: AtomicBool,
+    changed: Notify,
+}
+
+impl CompletionSignal {
+    fn mark(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) struct CompletionGuard(pub(crate) Arc<CompletionSignal>);
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        self.0.mark();
+        self.0.changed.notify_waiters();
+    }
+}
 
 use crate::supervisor::Shared;
 use crate::{Key, SubmissionId};
@@ -42,7 +65,7 @@ pub struct Control {
     id: SubmissionId,
     key: Key,
     shared: Weak<Shared>,
-    finished: CancellationToken,
+    finished: Arc<CompletionSignal>,
 }
 
 impl Control {
@@ -50,7 +73,7 @@ impl Control {
         id: SubmissionId,
         key: Key,
         shared: Weak<Shared>,
-        finished: CancellationToken,
+        finished: Arc<CompletionSignal>,
     ) -> Self {
         Self {
             id,
@@ -84,16 +107,32 @@ impl Control {
         }
     }
 
+    /// For the receiver of the result, which can be ahead of the publisher.
+    pub(crate) fn finish(&self) {
+        self.finished.mark();
+    }
+
     /// Returns whether the submission has finished.
     pub fn is_finished(&self) -> bool {
-        self.finished.is_cancelled()
+        self.finished.ready.load(Ordering::Acquire)
     }
 
     /// Waits for completion without consuming the result.
     ///
-    /// Multiple callers can wait concurrently or after completion.
+    /// Multiple callers can wait concurrently or after completion. A result
+    /// receiver's waker runs synchronously during publication and can delay
+    /// notification of pending controls if it blocks. A control polled after
+    /// the result has been consumed can complete without that notification.
     pub async fn wait(&self) {
-        crate::wake::wait(self.finished.cancelled()).await;
+        let mut changed = std::pin::pin!(self.finished.changed.notified());
+        crate::wake::wait(std::future::poll_fn(|cx| {
+            if self.is_finished() {
+                Poll::Ready(())
+            } else {
+                changed.as_mut().poll(cx)
+            }
+        }))
+        .await;
     }
 }
 

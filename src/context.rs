@@ -1,59 +1,121 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
-};
-use tokio::sync::Notify;
+use std::future::poll_fn;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, ready};
+use std::time::Duration;
 
-// Record stop while holding the registry lock, without invoking any waker.
-// Publication happens after unlocking; the flag itself is never rolled back.
-#[derive(Debug, Clone, Default)]
+use tokio::sync::Notify;
+use tokio::time::{Instant, Sleep, sleep_until};
+
+/// The stop of one submission: a flag, its deadline and two groups of waiters.
+///
+/// The registry changes it under its lock and wakes nobody there. Wakes follow
+/// after unlocking, owners first: public wakers can run arbitrary code.
+#[derive(Clone, Default)]
 pub(crate) struct StopSignal(Arc<StopState>);
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct StopState {
-    bits: AtomicU8,
-    wake: Notify,
+    stopped: AtomicBool,
+    // None until the stop, and for a grace too long to represent.
+    deadline: Mutex<Option<Instant>>,
+    owner: Notify,
+    public: Notify,
+}
+
+impl std::fmt::Debug for StopSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopSignal")
+            .field("stopped", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StopSignal {
-    const STOPPED: u8 = 1;
-    const PUBLISHED: u8 = 2;
-
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn mark(&self) {
-        self.0.bits.fetch_or(Self::STOPPED, Ordering::Release);
+    /// Records the stop. The deadline goes first, so that whoever sees the flag
+    /// also sees when the grace ends.
+    pub(crate) fn stop(&self, grace: Duration) {
+        self.tighten(grace);
+        self.0.stopped.store(true, Ordering::Release);
+    }
+
+    /// Later requests can only bring the deadline closer.
+    pub(crate) fn tighten(&self, grace: Duration) {
+        if let Some(at) = Instant::now().checked_add(grace) {
+            let mut deadline = self.0.deadline.lock().unwrap();
+            *deadline = Some(deadline.map_or(at, |old| old.min(at)));
+        }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.bits.load(Ordering::Acquire) & Self::STOPPED != 0
+        self.0.stopped.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_published(&self) -> bool {
-        self.0.bits.load(Ordering::Acquire) & Self::PUBLISHED != 0
-    }
-
-    pub(crate) fn publish(&self) {
-        if self.0.bits.fetch_or(Self::PUBLISHED, Ordering::AcqRel) & Self::PUBLISHED == 0 {
-            self.0.wake.notify_waiters();
+    /// When the grace ends. `None` before the stop and for an unlimited grace.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.is_cancelled() {
+            *self.0.deadline.lock().unwrap()
+        } else {
+            None
         }
+    }
+
+    /// Wakes the owner's task, where every wait checks the flag on each poll.
+    pub(crate) fn wake_owner(&self) {
+        self.0.owner.notify_one();
+    }
+
+    /// Wakes everyone else. Repeating it is harmless and can help: an earlier
+    /// shutdown, held up in another owner's waker, may not have come here yet.
+    pub(crate) fn wake_public(&self) {
+        self.0.public.notify_waiters();
     }
 
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn cancel(&self) {
-        self.mark();
-        self.publish();
+        self.stop(Duration::MAX);
+        self.wake_owner();
+        self.wake_public();
     }
 
     pub(crate) async fn cancelled(&self) {
-        let mut notified = std::pin::pin!(self.0.wake.notified());
-        std::future::poll_fn(|cx| {
+        let mut notified = pin!(self.0.public.notified());
+        poll_fn(|cx| {
             if self.is_cancelled() {
-                std::task::Poll::Ready(())
+                Poll::Ready(())
             } else {
                 notified.as_mut().poll(cx)
+            }
+        })
+        .await;
+    }
+
+    /// Completes once the stop has been requested and its grace is over.
+    pub(crate) async fn expired(&self) {
+        let mut changed = pin!(self.0.owner.notified());
+        let mut timer: Option<Pin<Box<Sleep>>> = None;
+        poll_fn(|cx| {
+            loop {
+                // Any wake can bring the task here, so look at the deadline anew.
+                if let Some(at) = self.deadline() {
+                    if Instant::now() >= at {
+                        return Poll::Ready(());
+                    }
+                    let timer = timer.get_or_insert_with(|| Box::pin(sleep_until(at)));
+                    if timer.deadline() != at {
+                        timer.as_mut().reset(at);
+                    }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                }
+                ready!(changed.as_mut().poll(cx));
+                changed.set(self.0.owner.notified());
             }
         })
         .await;
