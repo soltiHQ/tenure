@@ -24,19 +24,19 @@ tasks:
     desc: Run Rust Clippy
     cmds:
       - task: rust:lint
-        vars: { LINT_ARGS: '--workspace --all-targets --locked -- -D warnings' }
+        vars: { LINT_ARGS: '--workspace --all-features --all-targets --locked -- -D warnings' }
 
   ci/rust/test:
     desc: Run Rust tests
     cmds:
       - task: rust:test
-        vars: { TEST_ARGS: '--workspace --locked' }
+        vars: { TEST_ARGS: '--workspace --all-features --locked' }
 
   ci/rust/docs:
     desc: Run Rust docs checks
     cmds:
       - task: rust:docs
-        vars: { DOCS_ARGS: '--workspace --no-deps --document-private-items --locked' }
+        vars: { DOCS_ARGS: '--workspace --all-features --no-deps --document-private-items --locked' }
 
   ci/rust/audit:
     desc: Run Rust audit
@@ -61,3 +61,9 @@ tasks:
       - task: markdown:fmt/fix
         vars:
           FMT_ARGS: '{{.markdown_paths}}'
+
+  ci/rust/package:
+    desc: Verify the crates.io package
+    cmds:
+      - task: rust:publish/dry-run
+        vars: { CRATE: tenure }

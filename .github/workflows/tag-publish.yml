@@ -1,0 +1,36 @@
+name: Tag publish
+
+on:
+  push:
+    tags: ['v*', '!v*\+*']
+
+concurrency:
+  group: tag-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Verify crates.io package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mr-chelyshkin/actions/task-run@772ed02edbc40cbc539a507e0f55972da7cc7c8e # v3
+        with:
+          task: ci/rust/package
+
+  release:
+    name: Publish crate and GitHub release
+    needs: package
+    permissions:
+      contents: write
+    uses: soltiHQ/actions/.github/workflows/rust-release.yml@170aa407e8cf548d2f18f613d46381eb8d7cd495 # v1
+    with:
+      crates-file: .github/crates.txt
+      default-branch: main
+    secrets:
+      crates-io-token: ${{ secrets.CRATES_IO_TOKEN }}
