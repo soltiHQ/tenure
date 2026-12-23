@@ -7,7 +7,7 @@ license    = "Apache-2.0"
 
 version      = "0.0.1"
 edition      = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 
 keywords   = ["supervisor", "tokio", "task", "retry", "shutdown"]
 categories = ["asynchronous", "concurrency"]
