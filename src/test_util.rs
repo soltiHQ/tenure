@@ -1,0 +1,82 @@
+//! Test tasks without starting a supervisor.
+
+use crate::context::StopSignal;
+
+use crate::{Key, TaskContext};
+
+/// Creates attempt contexts for one submission under test.
+///
+/// # Example
+///
+/// ```
+/// use tenure::test_util::TestContext;
+/// let mut test = TestContext::new("report");
+/// let ctx = test.next_attempt();
+/// assert_eq!(ctx.attempt(), 1);
+/// test.cancel();
+/// assert!(ctx.is_cancelled());
+/// ```
+#[derive(Debug)]
+pub struct TestContext {
+    next: TaskContext,
+}
+
+impl TestContext {
+    /// Starts a new sequence of attempts for this key.
+    pub fn new(key: impl Into<Key>) -> Self {
+        Self {
+            next: TaskContext {
+                key: key.into(),
+                attempt: 1,
+                token: StopSignal::new(),
+            },
+        }
+    }
+
+    /// Returns the next context, counting from one up to `u32::MAX`.
+    pub fn next_attempt(&mut self) -> TaskContext {
+        let ctx = self.next.clone();
+        self.next.attempt = ctx.attempt.saturating_add(1);
+        ctx
+    }
+
+    /// Cancels all contexts created by this instance.
+    pub fn cancel(&self) {
+        self.next.token.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_reaches_a_waiting_task() {
+        async fn worker(ctx: TaskContext) -> Result<u32, &'static str> {
+            assert!(!ctx.is_cancelled());
+            ctx.cancelled().await;
+            assert!(ctx.is_cancelled());
+            Ok(ctx.attempt())
+        }
+
+        let mut test = TestContext::new("worker");
+        let task = worker(test.next_attempt());
+        let stop = async { test.cancel() };
+
+        let (result, ()) = tokio::join!(biased; timeout(Duration::from_secs(1), task), stop);
+        assert_eq!(result.unwrap(), Ok(1));
+        assert!(test.next_attempt().is_cancelled());
+    }
+
+    #[test]
+    fn attempts_have_independent_numbers() {
+        let mut test = TestContext::new("sync");
+        let first = test.next_attempt();
+        let second = test.next_attempt();
+        assert_eq!(first.attempt(), 1);
+        assert_eq!(second.attempt(), 2);
+    }
+}
