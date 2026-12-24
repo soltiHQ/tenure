@@ -50,6 +50,22 @@ impl std::fmt::Debug for Shared {
 }
 
 impl Shared {
+    // Most registry updates are short. Retry briefly before blocking the
+    // worker, with fewer lock attempts as contention persists. Long updates
+    // (e.g. snapshot or shutdown) still fall back to the standard mutex.
+    #[inline]
+    fn lock(&self) -> std::sync::MutexGuard<'_, Registry<Work>> {
+        for shift in 0..6 {
+            if let Ok(guard) = self.registry.try_lock() {
+                return guard;
+            }
+            for _ in 0..1 << shift {
+                std::hint::spin_loop();
+            }
+        }
+        self.registry.lock().unwrap()
+    }
+
     #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Self::create(tokio::runtime::Handle::current(), Config::default())
@@ -77,7 +93,7 @@ impl Shared {
         signal: impl FnOnce(&T),
     ) -> T {
         let (result, notify) = {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = self.lock();
             let result = change(&mut registry);
             let notify = registry.journal.commit();
             (result, notify)
@@ -93,15 +109,15 @@ impl Shared {
     }
 
     pub(crate) fn lookup(&self, key: &Key) -> Option<crate::observe::KeySnapshot> {
-        self.registry.lock().unwrap().lookup(key)
+        self.lock().lookup(key)
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
-        self.registry.lock().unwrap().snapshot()
+        self.lock().snapshot()
     }
 
     pub(crate) fn subscribe(self: &Arc<Self>) -> (Snapshot, Events) {
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.lock();
         let snapshot = registry.snapshot();
         registry.journal.subscribe();
         let events = Events {
@@ -112,11 +128,11 @@ impl Shared {
     }
 
     pub(crate) fn unsubscribe(&self) {
-        self.registry.lock().unwrap().journal.unsubscribe();
+        self.lock().journal.unsubscribe();
     }
 
     pub(crate) fn read_event(&self, cursor: &mut Revision) -> Option<Result<Event, RecvError>> {
-        let registry = self.registry.lock().unwrap();
+        let registry = self.lock();
         registry
             .journal
             .read(cursor)
@@ -124,7 +140,7 @@ impl Shared {
     }
 
     pub(super) fn published(&self) {
-        let drained = self.registry.lock().unwrap().published();
+        let drained = self.lock().published();
         if drained {
             self.drained.notify_waiters();
             // The last terminal event can be consumed before publication.
@@ -145,7 +161,7 @@ impl Shared {
     pub(crate) async fn drained(&self) {
         loop {
             let notified = self.drained.notified();
-            if self.registry.lock().unwrap().drained() {
+            if self.lock().drained() {
                 return;
             }
             crate::wake::wait(notified).await;

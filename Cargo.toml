@@ -5,7 +5,7 @@ description = "Keyed async task supervision for Tokio with typed results, retrie
 repository = "https://github.com/soltiHQ/tenure"
 license    = "Apache-2.0"
 
-version      = "0.0.1"
+version      = "0.0.2"
 edition      = "2024"
 rust-version = "1.100.0"
 
