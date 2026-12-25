@@ -18,6 +18,27 @@ use crate::policy::{Backoff, Policy, Restart, RetryDelay};
 use crate::submission::Publisher;
 use crate::{CancelResult, Handle, Key, SubmissionId, Task};
 
+/// A fixed number of concurrent attempts shared by independent supervisors.
+///
+/// Clones share permits only. Keys, events, cancellation and shutdown stay local.
+/// Waiting on a child under the same exhausted limit may deadlock, even if
+/// the child runs on a different supervisor.
+#[derive(Clone, Debug)]
+pub struct ConcurrencyLimit(Arc<Semaphore>);
+
+impl ConcurrencyLimit {
+    /// Creates a limit without requiring an entered runtime.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidConcurrency`] for zero or too many permits.
+    pub fn new(max: usize) -> Result<Self, ConfigError> {
+        if max == 0 || max > Semaphore::MAX_PERMITS {
+            return Err(ConfigError::InvalidConcurrency);
+        }
+        Ok(Self(Arc::new(Semaphore::new(max))))
+    }
+}
+
 /// Per-supervisor resource limits. Both execution limits are opt-in.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -145,21 +166,38 @@ impl Supervisor {
     ///
     /// Returns [`ConfigError`] for invalid limits or a missing runtime.
     pub fn with_config(config: Config) -> Result<Self, ConfigError> {
+        Self::build(config, None)
+    }
+
+    /// Uses `limit` in place of [`Config::max_concurrent_attempts`].
+    /// Pass clones of the same limit to share permits across supervisors.
+    ///
+    /// # Errors
+    /// Fails outside Tokio or with invalid key or event bounds.
+    pub fn with_concurrency_limit(
+        config: Config,
+        limit: ConcurrencyLimit,
+    ) -> Result<Self, ConfigError> {
+        Self::build(config, Some(limit))
+    }
+
+    fn build(config: Config, limit: Option<ConcurrencyLimit>) -> Result<Self, ConfigError> {
         if config.max_keys == Some(0) {
             return Err(ConfigError::InvalidKeyLimit);
         }
-        if config
-            .max_concurrent_attempts
-            .is_some_and(|n| n == 0 || n > Semaphore::MAX_PERMITS)
-        {
-            return Err(ConfigError::InvalidConcurrency);
-        }
+        let limit = match limit {
+            Some(limit) => Some(limit),
+            None => config
+                .max_concurrent_attempts
+                .map(ConcurrencyLimit::new)
+                .transpose()?,
+        };
         if config.event_capacity == 0 {
             return Err(ConfigError::InvalidEventCapacity);
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| ConfigError::NoRuntime)?;
         Ok(Self {
-            lease: Arc::new(Lease(Shared::create(runtime, config))),
+            lease: Arc::new(Lease(Shared::create(runtime, config, limit))),
         })
     }
 
