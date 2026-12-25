@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::context::StopSignal;
 use tokio::sync::{Notify, Semaphore};
 
-use super::{TaskBuilder, prepared::Pending};
+use super::{ConcurrencyLimit, TaskBuilder, prepared::Pending};
 use crate::observe::{Event, Events, RecvError, Revision, Snapshot};
 use crate::policy::{Backoff, Restart};
 use crate::registry::{Effect, Registry};
@@ -68,16 +68,18 @@ impl Shared {
 
     #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
-        Self::create(tokio::runtime::Handle::current(), Config::default())
+        Self::create(tokio::runtime::Handle::current(), Config::default(), None)
     }
 
-    pub(crate) fn create(runtime: tokio::runtime::Handle, config: Config) -> Arc<Self> {
+    pub(super) fn create(
+        runtime: tokio::runtime::Handle,
+        config: Config,
+        limit: Option<ConcurrencyLimit>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             registry: Mutex::new(Registry::new(config.max_keys, config.event_capacity)),
             runtime,
-            permits: config
-                .max_concurrent_attempts
-                .map(|n| Arc::new(Semaphore::new(n))),
+            permits: limit.map(|limit| limit.0),
             changed: Notify::new(),
             drained: Notify::new(),
         })

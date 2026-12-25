@@ -78,7 +78,7 @@ mod state;
 pub mod observe;
 
 mod supervisor;
-pub use supervisor::{Config, ConfigError, SubmitError, Supervisor, TaskBuilder};
+pub use supervisor::{ConcurrencyLimit, Config, ConfigError, SubmitError, Supervisor, TaskBuilder};
 
 pub mod policy;
 
