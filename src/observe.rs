@@ -90,6 +90,7 @@ pub enum Phase {
     /// An attempt has been admitted.
     Running,
     /// The attempt returned. The next policy decision or cleanup is pending.
+    #[non_exhaustive]
     Deciding {
         /// Classification without borrowing the typed result.
         result: AttemptResult,
@@ -97,6 +98,7 @@ pub enum Phase {
         elapsed: Duration,
     },
     /// Waiting between attempts.
+    #[non_exhaustive]
     Backoff {
         /// The original scheduled delay.
         delay: Duration,
@@ -318,6 +320,7 @@ impl Journal {
 
 /// Current owner and optional waiting replacement for a key.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct KeySnapshot {
     /// Submission that still owns the key.
     pub owner: Status,
