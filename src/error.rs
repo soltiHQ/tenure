@@ -51,11 +51,34 @@ pub enum AttemptError<E> {
     },
 }
 
+/// Holds the original application error after
+/// [`Completion::into_dyn_result`](crate::Completion::into_dyn_result).
+///
+/// [`AttemptError`] borrows the underlying error through [`AsRef`] so this
+/// wrapper adds no extra step to the [`source()`](std::error::Error::source) chain.
+#[derive(Debug)]
+pub struct DynSource<E>(pub E);
+
+// DynSource deliberately has no Error impl, so this impl is disjoint
+// from the one derived for AttemptError<E> where E: Error.
+impl<E> std::error::Error for AttemptError<DynSource<E>>
+where
+    E: fmt::Debug + AsRef<dyn std::error::Error + Send + Sync>,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Task { error } => Some(error.0.as_ref()),
+            Self::Timeout { .. } | Self::Panicked { .. } => None,
+        }
+    }
+}
+
 /// Describes how an accepted submission ended without a value.
 ///
 /// A submission may end before its first attempt starts. When the application
 /// error implements [`std::error::Error`] and is `'static`, the error chain
 /// for an application failure leads through [`AttemptError`] to that error.
+/// For dynamic errors, see [`Completion::into_dyn_result`](crate::Completion::into_dyn_result).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TaskError<E> {
@@ -96,6 +119,25 @@ pub enum TaskError<E> {
     Superseded,
 }
 
+impl<E> TaskError<E> {
+    pub(crate) fn into_dyn_source(self) -> TaskError<DynSource<E>> {
+        match self {
+            Self::Failed { error, attempts } => TaskError::Failed {
+                error: match error {
+                    AttemptError::Task { error } => AttemptError::from(DynSource(error)),
+                    AttemptError::Timeout { timeout } => AttemptError::Timeout { timeout },
+                    AttemptError::Panicked { reason } => AttemptError::Panicked { reason },
+                },
+                attempts,
+            },
+            Self::Cancelled { reason } => TaskError::Cancelled { reason },
+            Self::PolicyPanicked { reason } => TaskError::PolicyPanicked { reason },
+            Self::Interrupted => TaskError::Interrupted,
+            Self::Superseded => TaskError::Superseded,
+        }
+    }
+}
+
 /// Identifies what triggered a stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -122,7 +164,7 @@ impl fmt::Display for StopReason {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, io};
+    use std::{assert_matches, error::Error, io};
 
     use super::*;
 
@@ -142,5 +184,31 @@ mod tests {
             .unwrap();
 
         assert_eq!(original.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn dynamic_sources_preserve_timeout_and_cancellation() {
+        use StopReason::Shutdown;
+
+        type Failure = TaskError<Box<dyn Error + Send + Sync>>;
+
+        let timeout = Duration::from_secs(3);
+        let failure = Failure::Failed {
+            error: AttemptError::Timeout { timeout },
+            attempts: 2,
+        }
+        .into_dyn_source();
+        assert!(failure.source().unwrap().source().is_none());
+        assert_matches!(
+            failure,
+            TaskError::Failed {
+                error: AttemptError::Timeout { timeout: limit },
+                attempts: 2,
+            } if limit == timeout
+        );
+
+        let stopped = Failure::Cancelled { reason: Shutdown }.into_dyn_source();
+        assert!(stopped.source().is_none());
+        assert_matches!(stopped, TaskError::Cancelled { reason: Shutdown });
     }
 }

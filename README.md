@@ -49,6 +49,11 @@ The first `?` on submission handles admission errors, such as an occupied key.
 The second, on `done.result`, handles execution errors. A cooperative task can
 return a successful value and a stop reason together.
 
+For tasks returning `anyhow::Error` or `Box<dyn Error + Send + Sync>`, use
+`done.into_dyn_result()?`. This preserves the `source()` chain through
+`TaskError` and `AttemptError` to the original error. Read any metadata you need
+before the call consumes `done`. The retry filter still receives `&E`.
+
 ## Pick a scenario
 
 | Run in this checkout | What to look for |

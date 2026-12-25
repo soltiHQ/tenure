@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::owner::Exit;
 use crate::supervisor::Shared;
-use crate::{CancelResult, Control, Key, StopReason, TaskError};
+use crate::{CancelResult, Control, DynSource, Key, StopReason, TaskError};
 
 /// Identifies one accepted submission in this process.
 ///
@@ -54,6 +54,43 @@ pub struct Completion<T, E> {
 }
 
 impl<T, E> Completion<T, E> {
+    /// Consumes the completion and exposes a dynamic application error as a source.
+    ///
+    /// Use this for tasks returning `anyhow::Error` or
+    /// `Box<dyn std::error::Error + Send + Sync>`. For concrete errors such
+    /// as [`std::io::Error`], use [`result`](Self::result) directly.
+    ///
+    /// # Errors
+    ///
+    /// Preserves the [`TaskError`] variant, including the attempt count in
+    /// [`TaskError::Failed`].
+    /// For an application failure, the source chain leads through
+    /// [`AttemptError`](crate::AttemptError) to the error borrowed from `E`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenure::{Supervisor, TaskContext};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> anyhow::Result<()> {
+    /// let supervisor = Supervisor::new()?;
+    /// let job = supervisor.submit("read", |_: TaskContext| async {
+    ///     Ok::<_, anyhow::Error>(42)
+    /// })?;
+    /// let done = job.await;
+    /// assert_eq!(done.into_dyn_result()?, 42);
+    /// # supervisor.shutdown(std::time::Duration::ZERO).await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn into_dyn_result(self) -> Result<T, TaskError<DynSource<E>>>
+    where
+        E: std::fmt::Debug + AsRef<dyn std::error::Error + Send + Sync> + 'static,
+    {
+        self.result.map_err(TaskError::into_dyn_source)
+    }
+
     pub(crate) fn from_execution(
         id: SubmissionId,
         key: Key,
