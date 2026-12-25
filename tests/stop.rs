@@ -84,6 +84,44 @@ impl Wake for Woken {
     }
 }
 
+#[tokio::test]
+async fn a_ready_operation_finishes_without_registering_a_stop_waiter() {
+    let supervisor = Supervisor::new().unwrap();
+    let (job, ctx) = stuck(&supervisor, "ready").await;
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    let control = job.control();
+    let mut wait = std::pin::pin!(ctx.run_until_cancelled(async move {
+        assert_eq!(control.cancel(Duration::ZERO), CancelResult::Accepted);
+        42
+    }));
+    let result = wait.as_mut().poll(&mut Context::from_waker(&waker));
+    assert_eq!(result, std::task::Poll::Ready(Some(42)));
+    assert!(!woken.0.load(SeqCst));
+    assert_eq!(job.await.stop_reason, Some(StopReason::Requested));
+}
+
+#[tokio::test]
+async fn a_stop_during_the_first_pending_poll_wakes_the_waiter_safely() {
+    let supervisor = Supervisor::new().unwrap();
+    let (job, ctx) = stuck(&supervisor, "pending").await;
+    let (tx, rx) = mpsc::channel();
+    let waker = Arc::new(OnWake(move || {
+        tx.send(()).unwrap();
+        panic!("broken waiter");
+    }));
+    let wait = park(
+        ctx.run_until_cancelled(async {
+            assert_eq!(job.cancel(Duration::ZERO), CancelResult::Accepted);
+            pending::<()>().await
+        }),
+        waker,
+    );
+    rx.try_recv().unwrap();
+    assert_eq!(wait.await, None);
+    assert_eq!(job.await.stop_reason, Some(StopReason::Requested));
+}
+
 fn start_shutdown(s: &Supervisor, grace: Duration) -> std::thread::JoinHandle<()> {
     let s = s.clone();
     std::thread::spawn(move || {

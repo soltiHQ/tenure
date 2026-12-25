@@ -207,11 +207,37 @@ impl TaskContext {
     /// # async fn flush() -> io::Result<()> { Ok(()) }
     /// ```
     pub async fn run_until_cancelled<F: Future>(&self, future: F) -> Option<F::Output> {
-        tokio::select! {
-            biased;
-            () = self.cancelled() => None,
-            result = future => Some(result),
-        }
+        let mut future = pin!(future);
+        let mut cancelled = pin!(self.cancelled());
+        let mut subscribed = false;
+        poll_fn(|cx| {
+            // Yield on an exhausted Tokio budget, as select! does.
+            if !tokio::task::coop::has_budget_remaining() {
+                drop(ready!(tokio::task::coop::poll_proceed(cx)));
+            }
+
+            // Once subscribed, refresh the waker before polling the operation.
+            let stopped = if subscribed {
+                cancelled.as_mut().poll(cx).is_ready()
+            } else {
+                self.is_cancelled()
+            };
+            if stopped {
+                return Poll::Ready(None);
+            }
+
+            let result = future.as_mut().poll(cx);
+            if result.is_pending() && !subscribed {
+                subscribed = cancelled.as_mut().poll(cx).is_pending();
+                if !subscribed {
+                    // Cancellation raced the first poll. Preserve its Pending
+                    // and arrange the wake we missed before subscribing.
+                    crate::wake::isolate(|| cx.waker().wake_by_ref());
+                }
+            }
+            result.map(Some)
+        })
+        .await
     }
 }
 
