@@ -25,6 +25,7 @@ pub(crate) enum Skipped {
 #[must_use]
 pub(crate) enum Effect<P> {
     None,
+    Start(P, StopSignal),
     Wake(StopSignal),
     Removed(Reservation<P>, Skipped, Option<StopSignal>),
 }
@@ -217,6 +218,21 @@ impl<P> Registry<P> {
             ControlFlow::Continue(entry.attempts)
         } else {
             ControlFlow::Break(())
+        }
+    }
+
+    pub(crate) fn submit_or_replace(
+        &mut self,
+        key: &Key,
+        work: P,
+        grace: Duration,
+    ) -> Result<(SubmissionId, Effect<P>), (SubmitError, P)> {
+        // A busy submit leaves the ID and journal untouched. The key stays
+        // occupied until this registry update completes.
+        match self.submit(key) {
+            Ok((id, token)) => Ok((id, Effect::Start(work, token))),
+            Err(SubmitError::KeyBusy) => self.replace(key, None, work, grace),
+            Err(error) => Err((error, work)),
         }
     }
 

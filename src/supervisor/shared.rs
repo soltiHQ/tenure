@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::context::StopSignal;
 use tokio::sync::{Notify, Semaphore};
 
-use super::{ConcurrencyLimit, TaskBuilder, prepared::Pending};
+use super::{Admission, ConcurrencyLimit, TaskBuilder, prepared::Pending};
 use crate::observe::{Event, Events, RecvError, Revision, Snapshot};
 use crate::policy::{Backoff, Restart};
 use crate::registry::{Effect, Registry};
@@ -182,15 +182,18 @@ impl Shared {
     }
 
     pub(super) fn replace(
-        &self,
+        self: &Arc<Self>,
         key: &Key,
-        target: Option<SubmissionId>,
+        admission: Admission,
         work: Work,
         grace: Duration,
     ) -> Result<SubmissionId, SubmitError> {
         // Release the lock before waking the owner or dropping user data.
         let result = self.update_signalled(
-            |registry| registry.replace(key, target, work, grace),
+            |registry| match admission {
+                Admission::Replace(target) => registry.replace(key, target, work, grace),
+                Admission::SubmitOrReplace => registry.submit_or_replace(key, work, grace),
+            },
             |result| {
                 if let Ok((_, effect)) = result {
                     wake(std::slice::from_ref(effect));
@@ -201,7 +204,10 @@ impl Shared {
             work.reject();
             error
         })?;
-        effect.dispose(self);
+        match effect {
+            Effect::Start(work, token) => work.start(id, self.clone(), token),
+            effect => effect.dispose(self),
+        }
         Ok(id)
     }
 

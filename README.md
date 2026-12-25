@@ -104,6 +104,11 @@ process. A normal submission to a busy key returns `SubmitError::KeyBusy`, even
 during backoff. Use the key and ID from the same supervisor for targeted
 commands.
 
+Use `supervisor.submit_or_replace(key, grace, task)` to start a task if the key
+is free or replace the current target in one atomic operation. The builder
+form is `supervisor.task(task).submit_or_replace(key, grace)`. A replacement can
+use an existing key even when the supervisor has reached its key limit.
+
 1. Replacing A with B requests a stop of A and reserves B.
 1. While B is pending, target B to replace it with C. B receives `Superseded`
    with zero attempts. Targeting A instead returns `StaleTarget`.

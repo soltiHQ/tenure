@@ -138,13 +138,64 @@ async fn replacements_never_overlap_and_no_accepted_handle_is_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_submit_or_replace_accepts_every_call_without_overlap() {
+    const PRODUCERS: usize = 6;
+    let supervisor = Supervisor::new().unwrap();
+    let start = Arc::new(Barrier::new(PRODUCERS));
+    let busy = Arc::new(AtomicBool::new(false));
+    let mut producers = JoinSet::new();
+    for _ in 0..PRODUCERS {
+        let s = supervisor.clone();
+        let start = start.clone();
+        let busy = busy.clone();
+        producers.spawn(async move {
+            let task = move |_: TaskContext| {
+                assert!(!busy.swap(true, SeqCst), "overlapping attempts");
+                let guard = DropGuard::new(busy.clone(), |flag| flag.store(false, SeqCst));
+                async move {
+                    let _guard = guard;
+                    tokio::task::yield_now().await;
+                    Ok::<_, ()>(())
+                }
+            };
+            let mut completed = 0;
+            start.wait().await;
+            for _ in 0..100 {
+                let handle = s
+                    .submit_or_replace("worker", Duration::ZERO, task.clone())
+                    .unwrap();
+                let id = handle.id();
+                let done = handle.await;
+                assert_eq!(done.id, id);
+                match done.result {
+                    Ok(()) => completed += 1,
+                    Err(TaskError::Superseded) => assert_eq!(done.attempts, 0),
+                    Err(TaskError::Cancelled { reason, .. }) => {
+                        assert_eq!(reason, StopReason::Replaced);
+                    }
+                    Err(other) => panic!("{other:?}"),
+                }
+            }
+            completed
+        });
+    }
+    let counts = timeout(LIMIT, producers.join_all()).await.unwrap();
+    assert!(counts.into_iter().any(|count| count > 0));
+    assert!(!busy.load(SeqCst));
+    assert!(supervisor.snapshot().submissions.is_empty());
+    timeout(LIMIT, supervisor.shutdown(Duration::ZERO))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registration_replacement_and_cancel_racing_shutdown_are_drained() {
     for _ in 0..32 {
         let supervisor = Supervisor::new().unwrap();
         let a = supervisor.submit("key", idle).unwrap();
-        let start = Arc::new(Barrier::new(4));
+        let start = Arc::new(Barrier::new(5));
         let mut tasks = JoinSet::new();
-        for action in 0..3 {
+        for action in 0..4 {
             let s = supervisor.clone();
             let target = a.control();
             let barrier = start.clone();
@@ -155,6 +206,11 @@ async fn registration_replacement_and_cancel_racing_shutdown_are_drained() {
                     1 => s
                         .replace(target.key(), target.id(), Duration::ZERO, idle)
                         .map(Some),
+                    2 => {
+                        let result = s.submit_or_replace("key", Duration::ZERO, idle);
+                        assert_matches!(&result, Ok(_) | Err(SubmitError::Closed));
+                        result.map(Some)
+                    }
                     _ => {
                         let _ = target.cancel(Duration::ZERO);
                         Ok(None)

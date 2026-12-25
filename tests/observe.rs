@@ -8,7 +8,7 @@ use std::task::Wake;
 use std::time::Duration;
 
 use tenure::observe::{AttemptResult, Change, FinishKind, Phase, RecvError};
-use tenure::policy::{Attempt, Backoff, Decision};
+use tenure::policy::{Attempt, Backoff, Decision, Restart};
 use tenure::{Config, StopReason, SubmitError, Supervisor, TaskContext, TaskError};
 use tokio::time::timeout;
 
@@ -107,6 +107,49 @@ async fn slow_cursor_detects_the_exact_gap_and_resyncs() {
     assert_matches!(&next.changes[..], [Change::Updated(status)] if status.id == seventh.id());
     s.shutdown(Duration::ZERO).await;
     assert!(job.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn submit_or_replace_commits_one_batch_even_at_the_key_limit() {
+    let s = Supervisor::with_config(Config::default().with_max_keys(1)).unwrap();
+    let (_, mut events) = s.subscribe();
+    let owner = s.submit_or_replace("worker", Duration::ZERO, idle).unwrap();
+    for phase in [Phase::Ready, Phase::Running] {
+        let event = events.recv().await.unwrap();
+        assert_matches!(&event.changes[..], [Change::Updated(job)]
+            if job.id == owner.id() && job.phase == phase);
+    }
+    assert_matches!(
+        s.submit_or_replace("other", Duration::ZERO, idle),
+        Err(SubmitError::KeyLimit)
+    );
+
+    let waiting = s.submit_or_replace("worker", Duration::MAX, idle).unwrap();
+    let latest = s
+        .task(|ctx: TaskContext| ready(if ctx.attempt() == 1 { Err(()) } else { Ok(42) }))
+        .policy(Restart::on_failure().max_retries(1))
+        .backoff(Backoff::constant(Duration::ZERO))
+        .submit_or_replace("worker", Duration::ZERO)
+        .unwrap();
+
+    let stop = events.recv().await.unwrap();
+    assert_matches!(&stop.changes[..], [Change::Updated(old), Change::Updated(next)]
+        if old.id == owner.id() && old.stop_reason == Some(StopReason::Replaced)
+        && next.id == waiting.id() && next.phase == Phase::Reserved);
+    let swap = events.recv().await.unwrap();
+    assert_matches!(&swap.changes[..], [Change::Finished { id, result: FinishKind::Superseded, attempts: 0, .. }, Change::Updated(next)]
+        if *id == waiting.id() && next.id == latest.id() && next.phase == Phase::Reserved);
+    let done = timeout(Duration::from_secs(1), latest).await.unwrap();
+    assert_matches!(waiting.await.result, Err(TaskError::Superseded));
+    assert_eq!(owner.await.stop_reason, Some(StopReason::Replaced));
+    assert_eq!(done.attempts, 2);
+    assert_eq!(done.result.unwrap(), 42);
+
+    s.shutdown(Duration::ZERO).await;
+    assert_matches!(
+        s.submit_or_replace("worker", Duration::ZERO, idle),
+        Err(SubmitError::Closed)
+    );
 }
 
 #[tokio::test(start_paused = true)]
