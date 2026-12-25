@@ -110,7 +110,7 @@ impl Shared {
         result
     }
 
-    pub(crate) fn lookup(&self, key: &Key) -> Option<crate::observe::KeySnapshot> {
+    pub(crate) fn lookup(&self, key: &str) -> Option<crate::observe::KeySnapshot> {
         self.lock().lookup(key)
     }
 

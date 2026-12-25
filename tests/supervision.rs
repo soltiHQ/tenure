@@ -434,12 +434,15 @@ async fn foreign_ids_cannot_target_equal_keys_and_current_replace_is_atomic() {
     );
     assert_matches!(a.submit("same", idle), Err(SubmitError::KeyBusy));
     assert_matches!(a.submit("other", idle), Err(SubmitError::KeyLimit));
-    let next = a.replace_current(key, idle, Duration::MAX).unwrap();
-    let view = a.lookup(key).unwrap();
-    assert_eq!(view.owner.id, first.id());
-    assert_eq!(view.reservation.unwrap().id, next.id());
+    let next = a.replace_current(key, Duration::MAX, idle).unwrap();
+    for view in [a.lookup(key), a.lookup("same")] {
+        let view = view.unwrap();
+        assert_eq!(view.owner.id, first.id());
+        assert_eq!(view.reservation.unwrap().id, next.id());
+    }
+    assert!(a.lookup("Same").is_none());
     let last = a
-        .replace_current(key, |_: TaskContext| ready(Ok::<_, ()>(42)), Duration::ZERO)
+        .replace_current(key, Duration::ZERO, |_: TaskContext| ready(Ok::<_, ()>(42)))
         .unwrap();
     assert_matches!(next.await.result, Err(TaskError::Superseded));
     assert_eq!(first.await.stop_reason, Some(StopReason::Replaced));

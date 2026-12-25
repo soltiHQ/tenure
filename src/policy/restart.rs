@@ -25,8 +25,8 @@ enum Mode {
 /// use tenure::policy::{Attempt, Decision, Policy, Restart};
 ///
 /// let mut policy = Restart::on_failure()
-///     .max_retries(2)
-///     .retry_if(|e: &io::Error| e.kind() == io::ErrorKind::ConnectionReset);
+///     .retry_if(|e: &io::Error| e.kind() == io::ErrorKind::ConnectionReset)
+///     .max_retries(2);
 ///
 /// let denied = io::Error::from(io::ErrorKind::PermissionDenied);
 /// let result = Err::<(), _>(AttemptError::from(denied));
@@ -73,12 +73,17 @@ impl Restart {
 
     /// Restricts retries of application errors to those accepted by `filter`.
     /// Timeouts and panics still follow the restart mode and retry limit.
-    pub fn retry_if<T, E>(mut self, mut filter: impl FnMut(&E) -> bool) -> impl Policy<T, E> {
-        move |attempt: &Attempt<'_, T, E>| match (self.decide(attempt), attempt.result) {
-            (Decision::Retry, Err(AttemptError::Task { error, .. })) if !filter(error) => {
-                Decision::Finish
-            }
-            (decision, _) => decision,
+    /// You can set the retry limit before or after calling this method.
+    pub fn retry_if<T, E>(
+        self,
+        mut filter: impl FnMut(&E) -> bool,
+    ) -> FilteredRestart<impl FnMut(&Attempt<'_, T, E>) -> bool> {
+        FilteredRestart {
+            restart: self,
+            filter: move |attempt: &Attempt<'_, T, E>| match attempt.result {
+                Err(AttemptError::Task { error, .. }) => filter(error),
+                _ => true,
+            },
         }
     }
 }
@@ -96,6 +101,31 @@ impl<T, E> Policy<T, E> for Restart {
                 Some(limit) if attempt.previous_failures >= limit => Decision::Finish,
                 _ => Decision::Retry,
             },
+        }
+    }
+}
+
+/// A restart policy with an application error filter from [`Restart::retry_if`].
+#[derive(Debug)]
+#[must_use]
+pub struct FilteredRestart<F> {
+    restart: Restart,
+    filter: F,
+}
+
+impl<F> FilteredRestart<F> {
+    /// Limits retries per consecutive run of failures.
+    pub fn max_retries(mut self, limit: u32) -> Self {
+        self.restart = self.restart.max_retries(limit);
+        self
+    }
+}
+
+impl<T, E, F: FnMut(&Attempt<'_, T, E>) -> bool> Policy<T, E> for FilteredRestart<F> {
+    fn decide(&mut self, attempt: &Attempt<'_, T, E>) -> Decision {
+        match self.restart.decide(attempt) {
+            Decision::Retry if !(self.filter)(attempt) => Decision::Finish,
+            decision => decision,
         }
     }
 }
@@ -122,6 +152,22 @@ mod tests {
         ] {
             let attempt = Attempt::new(number, previous, Duration::ZERO, &error);
             assert_eq!(policy.decide(&attempt), expected);
+        }
+    }
+
+    #[test]
+    fn retry_limit_works_on_either_side_of_the_filter() {
+        let filter = |code: &u16| *code == 503;
+        let restart = Restart::on_failure();
+        for mut policy in [
+            restart.max_retries(1).retry_if::<(), u16>(filter),
+            restart.retry_if(filter).max_retries(1),
+        ] {
+            let result = Err(AttemptError::from(503));
+            let first = Attempt::new(1, 0, Duration::ZERO, &result);
+            let second = Attempt::new(2, 1, Duration::ZERO, &result);
+            assert_eq!(policy.decide(&first), Decision::Retry);
+            assert_eq!(policy.decide(&second), Decision::Finish);
         }
     }
 

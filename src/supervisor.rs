@@ -6,6 +6,7 @@ mod shared;
 
 pub(crate) use shared::Shared;
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 
 use self::prepared::Prepared;
-use crate::observe::{Events, Snapshot};
+use crate::observe::{Events, KeySnapshot, Snapshot};
 use crate::policy::{Backoff, Policy, Restart, RetryDelay};
 use crate::submission::Publisher;
 use crate::{CancelResult, Handle, Key, SubmissionId, Task};
@@ -267,9 +268,9 @@ impl Supervisor {
         self.shared().snapshot()
     }
 
-    /// Looks up the owner and any waiting replacement for a key.
-    pub fn lookup(&self, key: &Key) -> Option<crate::observe::KeySnapshot> {
-        self.shared().lookup(key)
+    /// Looks up the owner and any waiting replacement by key or string slice.
+    pub fn lookup<Q: Borrow<str> + ?Sized>(&self, key: &Q) -> Option<KeySnapshot> {
+        self.shared().lookup(key.borrow())
     }
 
     /// Atomically replaces the current target (reservation first, otherwise owner).
@@ -280,8 +281,8 @@ impl Supervisor {
     pub fn replace_current<J>(
         &self,
         key: &Key,
-        task: J,
         grace: Duration,
+        task: J,
     ) -> Result<Handle<J::Output, J::Error>, SubmitError>
     where
         J: Task + Send + 'static,

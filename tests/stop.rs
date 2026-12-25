@@ -418,7 +418,7 @@ async fn any_later_request_can_end_the_grace_of_an_idle_owner() {
         assert_eq!(owner.cancel(Duration::MAX), CancelResult::Accepted);
         let mut waiting = Vec::new();
         if request == "replace the reservation" {
-            waiting.push(s.replace_current(owner.key(), next, Duration::MAX));
+            waiting.push(s.replace_current(owner.key(), Duration::MAX, next));
         }
         // The owner falls asleep with nothing to wait for but a new request.
         sleep(TICK).await;
@@ -426,7 +426,7 @@ async fn any_later_request_can_end_the_grace_of_an_idle_owner() {
             let result = owner.cancel(Duration::ZERO);
             assert_eq!(result, CancelResult::AlreadyRequested);
         } else {
-            waiting.push(s.replace_current(owner.key(), next, Duration::ZERO));
+            waiting.push(s.replace_current(owner.key(), Duration::ZERO, next));
         }
         assert!(waiting.iter().all(Result::is_ok));
         timeout(SECOND, owner).await.expect(request);
@@ -628,7 +628,7 @@ async fn shorten_during_observer_wake(action: Shorten) {
             None
         }
         Shorten::Replace => Some(s.replace(a.key(), a.id(), Duration::ZERO, next).unwrap()),
-        Shorten::ReplaceCurrent => Some(s.replace_current(a.key(), next, Duration::ZERO).unwrap()),
+        Shorten::ReplaceCurrent => Some(s.replace_current(a.key(), Duration::ZERO, next).unwrap()),
     };
     let signalled = ctx.is_cancelled();
     release.notify_one();

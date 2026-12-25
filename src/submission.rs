@@ -14,12 +14,18 @@ use crate::{CancelResult, Control, DynSource, Key, StopReason, TaskError};
 ///
 /// All attempts of the same submission share this ID. A new submission
 /// under the same key gets a different ID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubmissionId(pub(crate) u64, pub(crate) u64);
 
 impl std::fmt::Display for SubmissionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}", self.1, self.0)
+    }
+}
+
+impl std::fmt::Debug for SubmissionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SubmissionId({self})")
     }
 }
 
@@ -234,6 +240,13 @@ mod tests {
     const SECOND: Duration = Duration::from_secs(1);
     const ID: SubmissionId = SubmissionId(7, 0);
     const KEY: &str = "worker";
+
+    #[test]
+    fn submission_id_formats_scope_before_sequence() {
+        let id = SubmissionId(42, 7);
+        assert_eq!(id.to_string(), "7:42");
+        assert_eq!(format!("{id:?}"), "SubmissionId(7:42)");
+    }
 
     fn channel<T, E>() -> (Publisher<T, E>, Handle<T, E>) {
         let (publisher, bind) = Handle::channel(Key::from(KEY), Weak::new());

@@ -8,7 +8,7 @@ mod backoff;
 pub use backoff::{Backoff, BackoffError, Jitter, RetryDelay};
 
 mod restart;
-pub use restart::Restart;
+pub use restart::{FilteredRestart, Restart};
 
 /// Borrows the result of one completed attempt.
 #[derive(Debug)]

@@ -134,8 +134,8 @@ impl<P> Registry<P> {
         }
     }
 
-    pub(crate) fn lookup(&self, key: &Key) -> Option<KeySnapshot> {
-        let entry = self.keys.get(key)?;
+    pub(crate) fn lookup(&self, key: &str) -> Option<KeySnapshot> {
+        let (key, entry) = self.keys.get_key_value(key)?;
         let pending = match &entry.state {
             KeyState::Stopping { pending, .. } => {
                 pending.as_ref().map(|next| reservation(key, next.id))
