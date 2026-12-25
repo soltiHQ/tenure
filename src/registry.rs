@@ -367,10 +367,11 @@ impl<P> Registry<P> {
         if self.closed {
             return Err(SubmitError::Closed);
         }
-        self.last_id
+        let sequence = self
+            .last_id
             .checked_add(1)
-            .map(|sequence| SubmissionId(sequence, self.scope))
-            .ok_or(SubmitError::IdExhausted)
+            .expect("submission IDs exhausted");
+        Ok(SubmissionId(sequence, self.scope))
     }
 }
 
@@ -379,8 +380,9 @@ mod tests {
     use super::*;
     use CancelResult::{Accepted, Finished};
     use Effect::{Removed, Wake};
-    use SubmitError::{IdExhausted, KeyBusy, StaleTarget};
+    use SubmitError::{KeyBusy, StaleTarget};
     use std::assert_matches;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use tokio::time::Instant;
 
     const GRACE: Duration = Duration::from_secs(5);
@@ -482,10 +484,10 @@ mod tests {
         );
         let (b, _) = registry.replace(&key, Some(a), Job("B"), GRACE).unwrap();
         assert_eq!(b, SubmissionId(u64::MAX, registry.scope));
-        assert_matches!(
-            registry.replace(&key, Some(b), Job("C"), GRACE),
-            Err((IdExhausted, Job("C")))
-        );
+        let exhausted = catch_unwind(AssertUnwindSafe(|| {
+            registry.replace(&key, Some(b), Job("C"), GRACE)
+        }));
+        assert!(exhausted.is_err());
         let (next, token) = registry.finish(&key, a, None).unwrap().next.unwrap();
         assert_eq!((next.id, next.work), (b, Job("B")));
         let (Accepted, Wake(wake)) = registry.cancel(&key, b, GRACE) else {
@@ -494,7 +496,7 @@ mod tests {
         wake.cancel();
         assert!(token.is_cancelled());
         assert!(registry.finish(&key, b, None).is_some());
-        assert_matches!(registry.submit(&key), Err(IdExhausted));
+        assert!(catch_unwind(AssertUnwindSafe(|| registry.submit(&key))).is_err());
         assert!(registry.keys.is_empty());
     }
 }

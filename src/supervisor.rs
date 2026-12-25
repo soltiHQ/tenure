@@ -119,9 +119,6 @@ pub enum SubmitError {
     /// Shutdown has begun.
     #[error("supervisor closed")]
     Closed,
-    /// The supervisor has used every submission ID.
-    #[error("submission IDs exhausted")]
-    IdExhausted,
 }
 
 // Only public supervisor clones own this lease. Running tasks keep Shared alive.
