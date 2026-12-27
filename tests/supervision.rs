@@ -73,6 +73,65 @@ async fn one_attempt_by_default_and_typed_retry_filter() {
     assert_matches!(timed.result, Err(TaskError::Failed { error: AttemptError::Timeout { timeout, .. }, .. }) if timeout == SECOND);
 }
 
+#[tokio::test]
+async fn application_middleware_progress_and_a_typed_chain() {
+    use tokio::sync::mpsc;
+
+    struct Context {
+        task: TaskContext,
+        progress: mpsc::Sender<u32>,
+    }
+
+    fn instrument<F, Fut>(mut run: F, progress: mpsc::Sender<u32>) -> impl FnMut(TaskContext) -> Fut
+    where
+        F: FnMut(Context) -> Fut,
+        Fut: Future,
+    {
+        move |task| {
+            run(Context {
+                task,
+                progress: progress.clone(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct Retry;
+    struct User(String);
+    let supervisor = Supervisor::new().unwrap();
+    let (progress, mut received) = mpsc::channel(2);
+    let mut replies = [Err(Retry), Ok(User("Ada".into()))].into_iter();
+    let lookup = instrument(
+        move |ctx| {
+            let reply = replies.next().unwrap();
+            async move {
+                ctx.progress.send(ctx.task.attempt()).await.unwrap();
+                reply
+            }
+        },
+        progress,
+    );
+    let done = supervisor
+        .task(lookup)
+        .policy(Restart::on_failure().max_retries(1))
+        .backoff(Backoff::constant(Duration::ZERO))
+        .submit("lookup")
+        .unwrap()
+        .await;
+    assert_eq!(done.attempts, 2);
+    let user = done.result.unwrap();
+    assert_eq!(received.recv().await, Some(1));
+    assert_eq!(received.recv().await, Some(2));
+
+    let report = supervisor
+        .submit("report", move |_: TaskContext| {
+            ready(Ok::<_, ()>(format!("Hello, {}", user.0)))
+        })
+        .unwrap();
+    assert_eq!(report.await.result.unwrap(), "Hello, Ada");
+    supervisor.shutdown(Duration::ZERO).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn contexts_keep_their_attempt_number_and_share_one_stop_signal() {
     let s = Supervisor::new().unwrap();
@@ -113,16 +172,20 @@ async fn contexts_keep_their_attempt_number_and_share_one_stop_signal() {
 #[tokio::test(start_paused = true)]
 async fn completion_and_key_reuse_do_not_cancel_an_old_context() {
     let s = Supervisor::new().unwrap();
-    let old = s
+    let first = s
         .submit("worker", |ctx: TaskContext| ready(Ok::<_, ()>(ctx)))
         .unwrap()
-        .await
-        .result
-        .unwrap();
+        .await;
+    let old = first.result.unwrap();
+    assert_eq!(old.attempt(), 1);
     assert!(!old.is_cancelled());
-    let next = s.submit("worker", idle).unwrap();
+
+    let (next, current) = stuck(&s, "worker").await;
+    assert_ne!(next.id(), first.id);
+    assert_eq!(current.attempt(), 1);
     s.shutdown(Duration::ZERO).await;
     assert_eq!(next.await.stop_reason, Some(StopReason::Shutdown));
+    assert!(current.is_cancelled());
     assert!(timeout(SECOND, old.cancelled()).await.is_err());
     assert!(!old.is_cancelled());
 }
@@ -434,12 +497,15 @@ async fn foreign_ids_cannot_target_equal_keys_and_current_replace_is_atomic() {
     );
     assert_matches!(a.submit("same", idle), Err(SubmitError::KeyBusy));
     assert_matches!(a.submit("other", idle), Err(SubmitError::KeyLimit));
-    let next = a.replace_current(key, idle, Duration::MAX).unwrap();
-    let view = a.lookup(key).unwrap();
-    assert_eq!(view.owner.id, first.id());
-    assert_eq!(view.reservation.unwrap().id, next.id());
+    let next = a.replace_current(key, Duration::MAX, idle).unwrap();
+    for view in [a.lookup(key), a.lookup("same")] {
+        let view = view.unwrap();
+        assert_eq!(view.owner.id, first.id());
+        assert_eq!(view.reservation.unwrap().id, next.id());
+    }
+    assert!(a.lookup("Same").is_none());
     let last = a
-        .replace_current(key, |_: TaskContext| ready(Ok::<_, ()>(42)), Duration::ZERO)
+        .replace_current(key, Duration::ZERO, |_: TaskContext| ready(Ok::<_, ()>(42)))
         .unwrap();
     assert_matches!(next.await.result, Err(TaskError::Superseded));
     assert_eq!(first.await.stop_reason, Some(StopReason::Replaced));

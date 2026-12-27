@@ -49,6 +49,11 @@ The first `?` on submission handles admission errors, such as an occupied key.
 The second, on `done.result`, handles execution errors. A cooperative task can
 return a successful value and a stop reason together.
 
+For tasks returning `anyhow::Error` or `Box<dyn Error + Send + Sync>`, use
+`done.into_dyn_result()?`. This preserves the `source()` chain through
+`TaskError` and `AttemptError` to the original error. Read any metadata you need
+before the call consumes `done`. The retry filter still receives `&E`.
+
 ## Pick a scenario
 
 | Run in this checkout | What to look for |
@@ -98,6 +103,11 @@ Keys are scoped to their supervisor. Submission IDs are unique within the
 process. A normal submission to a busy key returns `SubmitError::KeyBusy`, even
 during backoff. Use the key and ID from the same supervisor for targeted
 commands.
+
+Use `supervisor.submit_or_replace(key, grace, task)` to start a task if the key
+is free or replace the current target in one atomic operation. The builder form
+is `supervisor.task(task).submit_or_replace(key, grace)`. A replacement can use
+an existing key even when the supervisor has reached its key limit.
 
 1. Replacing A with B requests a stop of A and reserves B.
 1. While B is pending, target B to replace it with C. B receives `Superseded`

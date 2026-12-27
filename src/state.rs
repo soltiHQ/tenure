@@ -213,6 +213,7 @@ mod tests {
         assert_eq!(key.replace(A, item(B)), StopOwner);
         assert_eq!(key.cancel(B), (Accepted, Some(item(B))));
         assert_eq!(key.cancel(B), (Finished, None));
+        assert_eq!(key.replace(B, item(C)), Rejected(item(C)));
         assert!(!key.submit(C));
         assert_eq!(
             key,

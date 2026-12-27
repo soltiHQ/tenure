@@ -1,11 +1,12 @@
 mod gate;
 mod prepared;
 #[cfg(test)]
-mod replace;
+mod replace_tests;
 mod shared;
 
 pub(crate) use shared::Shared;
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 
 use self::prepared::Prepared;
-use crate::observe::{Events, Snapshot};
+use crate::observe::{Events, KeySnapshot, Snapshot};
 use crate::policy::{Backoff, Policy, Restart, RetryDelay};
 use crate::submission::Publisher;
 use crate::{CancelResult, Handle, Key, SubmissionId, Task};
@@ -23,6 +24,28 @@ use crate::{CancelResult, Handle, Key, SubmissionId, Task};
 /// Clones share permits only. Keys, events, cancellation and shutdown stay local.
 /// Waiting on a child under the same exhausted limit may deadlock, even if
 /// the child runs on a different supervisor.
+///
+/// # Examples
+///
+/// Both supervisors accept the same key. Only one attempt can run at a time.
+///
+/// ```
+/// use tenure::{ConcurrencyLimit, Config, Supervisor, TaskContext};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let limit = ConcurrencyLimit::new(1)?;
+/// let a = Supervisor::with_concurrency_limit(Config::default(), limit.clone())?;
+/// let b = Supervisor::with_concurrency_limit(Config::default(), limit)?;
+///
+/// let sync = |_: TaskContext| async { Ok::<_, std::io::Error>(()) };
+/// let first = a.submit("sync", sync)?;
+/// let second = b.submit("sync", sync)?;
+/// first.await.result?;
+/// second.await.result?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct ConcurrencyLimit(Arc<Semaphore>);
 
@@ -119,9 +142,6 @@ pub enum SubmitError {
     /// Shutdown has begun.
     #[error("supervisor closed")]
     Closed,
-    /// The supervisor has used every submission ID.
-    #[error("submission IDs exhausted")]
-    IdExhausted,
 }
 
 // Only public supervisor clones own this lease. Running tasks keep Shared alive.
@@ -228,6 +248,52 @@ impl Supervisor {
         self.task(task).submit(key)
     }
 
+    /// Atomically submits a task for a free key or replaces the current target.
+    ///
+    /// For an occupied key, this follows [`Self::replace_current`]. A waiting
+    /// reservation is superseded and the new task waits for the owner's cleanup.
+    /// The grace period applies only to the previous owner.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tenure::{StopReason, Supervisor, TaskContext};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let s = Supervisor::new()?;
+    /// let old = s.submit_or_replace("sync", Duration::ZERO, |_: TaskContext| {
+    ///     std::future::pending::<std::io::Result<()>>()
+    /// })?;
+    /// let latest = s.submit_or_replace("sync", Duration::ZERO, |_: TaskContext| async {
+    ///     Ok::<_, std::io::Error>(42)
+    /// })?;
+    /// assert_eq!(old.await.stop_reason, Some(StopReason::Replaced));
+    /// assert_eq!(latest.await.result?, 42);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubmitError::Closed`] after shutdown begins or [`SubmitError::KeyLimit`]
+    /// when a new key would exceed the configured limit.
+    pub fn submit_or_replace<J>(
+        &self,
+        key: impl Into<Key>,
+        grace: Duration,
+        task: J,
+    ) -> Result<Handle<J::Output, J::Error>, SubmitError>
+    where
+        J: Task + Send + 'static,
+        J::Future: Send,
+        J::Output: Send,
+        J::Error: Send,
+    {
+        self.task(task).submit_or_replace(key, grace)
+    }
+
     /// Atomically reserves the next owner and requests a stop of the current one.
     ///
     /// Target the reservation if one exists, otherwise target the owner.
@@ -270,12 +336,40 @@ impl Supervisor {
         self.shared().snapshot()
     }
 
-    /// Looks up the owner and any waiting replacement for a key.
-    pub fn lookup(&self, key: &Key) -> Option<crate::observe::KeySnapshot> {
-        self.shared().lookup(key)
+    /// Looks up the owner and any waiting replacement by key or string slice.
+    /// See [`Self::replace_current`] for an example.
+    pub fn lookup<Q: Borrow<str> + ?Sized>(&self, key: &Q) -> Option<KeySnapshot> {
+        self.shared().lookup(key.borrow())
     }
 
     /// Atomically replaces the current target (reservation first, otherwise owner).
+    ///
+    /// # Examples
+    ///
+    /// [`Self::lookup`] gives a snapshot. To replace only the observed ID,
+    /// use [`Self::replace`] instead.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tenure::{Supervisor, TaskContext};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let s = Supervisor::new()?;
+    /// let old = s.submit("worker", |_: TaskContext| {
+    ///     std::future::pending::<std::io::Result<()>>()
+    /// })?;
+    /// let current = s.lookup("worker").unwrap();
+    /// assert_eq!(current.owner.id, old.id());
+    ///
+    /// let next = s.replace_current(&current.owner.key, Duration::ZERO, |_: TaskContext| async {
+    ///     Ok::<_, std::io::Error>(())
+    /// })?;
+    /// next.await.result?;
+    /// assert!(s.lookup("worker").is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     /// Returns the same admission errors as [`Self::replace`], including
@@ -283,8 +377,8 @@ impl Supervisor {
     pub fn replace_current<J>(
         &self,
         key: &Key,
-        task: J,
         grace: Duration,
+        task: J,
     ) -> Result<Handle<J::Output, J::Error>, SubmitError>
     where
         J: Task + Send + 'static,
@@ -314,8 +408,12 @@ impl Supervisor {
     }
 }
 
-/// Typed submission options. Nothing runs until [`submit`](Self::submit)
-/// or [`replace`](Self::replace) succeeds.
+enum Admission {
+    Replace(Option<SubmissionId>),
+    SubmitOrReplace,
+}
+
+/// Typed submission options. Nothing runs until the supervisor accepts the task.
 #[must_use]
 #[derive(Debug)]
 pub struct TaskBuilder<'a, J, P = Restart, B = Backoff> {
@@ -417,6 +515,19 @@ where
         Ok(bind(id))
     }
 
+    /// Submits the configured task or atomically replaces the current target.
+    ///
+    /// # Errors
+    ///
+    /// See [`Supervisor::submit_or_replace`].
+    pub fn submit_or_replace(
+        self,
+        key: impl Into<Key>,
+        grace: Duration,
+    ) -> Result<Handle<J::Output, J::Error>, SubmitError> {
+        self.replace_impl(&key.into(), Admission::SubmitOrReplace, grace)
+    }
+
     /// Reserves the configured task using [`Supervisor::replace`] semantics.
     ///
     /// # Errors
@@ -428,7 +539,7 @@ where
         target: SubmissionId,
         grace: Duration,
     ) -> Result<Handle<J::Output, J::Error>, SubmitError> {
-        self.replace_impl(key, Some(target), grace)
+        self.replace_impl(key, Admission::Replace(Some(target)), grace)
     }
 
     /// Atomically replaces the current reservation or owner for the key.
@@ -440,19 +551,19 @@ where
         key: &Key,
         grace: Duration,
     ) -> Result<Handle<J::Output, J::Error>, SubmitError> {
-        self.replace_impl(key, None, grace)
+        self.replace_impl(key, Admission::Replace(None), grace)
     }
 
     fn replace_impl(
         self,
         key: &Key,
-        target: Option<SubmissionId>,
+        admission: Admission,
         grace: Duration,
     ) -> Result<Handle<J::Output, J::Error>, SubmitError> {
         let shared = self.shared;
         let (publisher, bind) = Handle::channel(key.clone(), Arc::downgrade(shared));
         let work = Box::new(self.prepare(key.clone(), publisher));
-        let id = shared.replace(key, target, work, grace)?;
+        let id = shared.replace(key, admission, work, grace)?;
         Ok(bind(id))
     }
 }

@@ -48,7 +48,7 @@ use crate::{AttemptError, Key, StopReason, SubmissionId};
 
 /// Position in one supervisor's sequence of committed changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Revision(u128);
+pub struct Revision(u64);
 
 /// An instantaneous view of all current owners and reservations.
 /// A key can appear twice. Match by both key and submission ID.
@@ -90,6 +90,7 @@ pub enum Phase {
     /// An attempt has been admitted.
     Running,
     /// The attempt returned. The next policy decision or cleanup is pending.
+    #[non_exhaustive]
     Deciding {
         /// Classification without borrowing the typed result.
         result: AttemptResult,
@@ -97,6 +98,7 @@ pub enum Phase {
         elapsed: Duration,
     },
     /// Waiting between attempts.
+    #[non_exhaustive]
     Backoff {
         /// The original scheduled delay.
         delay: Duration,
@@ -281,7 +283,11 @@ impl Journal {
         if !std::mem::take(&mut self.dirty) {
             return false;
         }
-        self.revision.0 += 1;
+        self.revision.0 = self
+            .revision
+            .0
+            .checked_add(1)
+            .expect("journal revisions exhausted");
         if self.readers == 0 {
             return false;
         }
@@ -300,13 +306,13 @@ impl Journal {
         if available == 0 {
             return None;
         }
-        let kept = self.ring.len();
-        if available > kept as u128 {
-            let missed = available - kept as u128;
+        let kept = self.ring.len() as u64;
+        if available > kept {
+            let missed = available - kept;
             cursor.0 += missed;
-            return Some(Err(RecvError::Lagged(missed)));
+            return Some(Err(RecvError::Lagged(missed.into())));
         }
-        let event = self.ring[kept - available as usize].clone();
+        let event = self.ring[(kept - available) as usize].clone();
         *cursor = event.revision;
         Some(Ok(event))
     }
@@ -314,9 +320,38 @@ impl Journal {
 
 /// Current owner and optional waiting replacement for a key.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct KeySnapshot {
     /// Submission that still owns the key.
     pub owner: Status,
     /// Replacement waiting for the owner's cleanup.
     pub reservation: Option<Status>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "journal revisions exhausted")]
+    fn last_revision_is_readable_and_never_wraps() {
+        let mut journal = Journal::new(1);
+        journal.revision = Revision(u64::MAX - 1);
+        journal.subscribe();
+        journal.record(|| Change::Shutdown);
+        assert!(journal.commit());
+        assert!(!journal.commit());
+
+        let mut cursor = Revision::default();
+        let lag = journal.read(&mut cursor).unwrap().unwrap_err();
+        assert_eq!(lag, RecvError::Lagged(u128::from(u64::MAX - 1)));
+        let last = journal.read(&mut cursor).unwrap().unwrap();
+        assert_eq!(last.revision, Revision(u64::MAX));
+        assert_eq!(cursor, last.revision);
+        assert!(journal.read(&mut cursor).is_none());
+
+        journal.unsubscribe();
+        journal.record(|| unreachable!());
+        journal.commit();
+    }
 }

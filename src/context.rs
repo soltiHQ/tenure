@@ -189,29 +189,73 @@ impl TaskContext {
     ///
     /// # Examples
     ///
-    /// Stop waiting for new jobs on cancellation. Finish processing a job
-    /// already received before checking for cancellation again.
+    /// Stop accepting jobs on cancellation. Finish the current job and flush
+    /// before returning. The single attempt takes ownership of the receiver.
     ///
     /// ```
-    /// use std::io;
-    /// use tenure::TaskContext;
-    /// use tokio::sync::mpsc;
+    /// use std::{io, time::Duration};
+    /// use tenure::{Supervisor, TaskContext};
+    /// use tokio::sync::{mpsc, oneshot};
     ///
-    /// async fn worker(ctx: TaskContext, mut rx: mpsc::Receiver<String>) -> io::Result<()> {
-    ///     while let Some(Some(job)) = ctx.run_until_cancelled(rx.recv()).await {
+    /// type Job = (String, oneshot::Sender<()>);
+    ///
+    /// async fn worker(ctx: TaskContext, mut rx: mpsc::Receiver<Job>) -> io::Result<()> {
+    ///     while let Some(Some((job, ack))) = ctx.run_until_cancelled(rx.recv()).await {
     ///         process(job).await?;
+    ///         let _ = ack.send(());
     ///     }
     ///     flush().await
     /// }
     /// # async fn process(_: String) -> io::Result<()> { Ok(()) }
     /// # async fn flush() -> io::Result<()> { Ok(()) }
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let s = Supervisor::new()?;
+    /// let (tx, rx) = mpsc::channel(8);
+    /// let mut rx = Some(rx);
+    /// let handle = s.submit("worker", move |ctx| worker(ctx, rx.take().unwrap()))?;
+    ///
+    /// let (ack, done) = oneshot::channel();
+    /// tx.send(("index".into(), ack)).await?;
+    /// done.await?;
+    /// let _ = handle.cancel(Duration::from_secs(5));
+    /// handle.await.result?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn run_until_cancelled<F: Future>(&self, future: F) -> Option<F::Output> {
-        tokio::select! {
-            biased;
-            () = self.cancelled() => None,
-            result = future => Some(result),
-        }
+        let mut future = pin!(future);
+        let mut cancelled = pin!(self.cancelled());
+        let mut subscribed = false;
+        poll_fn(|cx| {
+            // Yield on an exhausted Tokio budget, as select! does.
+            if !tokio::task::coop::has_budget_remaining() {
+                drop(ready!(tokio::task::coop::poll_proceed(cx)));
+            }
+
+            // Once subscribed, refresh the waker before polling the operation.
+            let stopped = if subscribed {
+                cancelled.as_mut().poll(cx).is_ready()
+            } else {
+                self.is_cancelled()
+            };
+            if stopped {
+                return Poll::Ready(None);
+            }
+
+            let result = future.as_mut().poll(cx);
+            if result.is_pending() && !subscribed {
+                subscribed = cancelled.as_mut().poll(cx).is_pending();
+                if !subscribed {
+                    // Cancellation raced the first poll. Preserve its Pending
+                    // and arrange the wake we missed before subscribing.
+                    crate::wake::isolate(|| cx.waker().wake_by_ref());
+                }
+            }
+            result.map(Some)
+        })
+        .await
     }
 }
 

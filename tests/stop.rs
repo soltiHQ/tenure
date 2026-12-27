@@ -84,6 +84,44 @@ impl Wake for Woken {
     }
 }
 
+#[tokio::test]
+async fn a_ready_operation_finishes_without_registering_a_stop_waiter() {
+    let supervisor = Supervisor::new().unwrap();
+    let (job, ctx) = stuck(&supervisor, "ready").await;
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    let control = job.control();
+    let mut wait = std::pin::pin!(ctx.run_until_cancelled(async move {
+        assert_eq!(control.cancel(Duration::ZERO), CancelResult::Accepted);
+        42
+    }));
+    let result = wait.as_mut().poll(&mut Context::from_waker(&waker));
+    assert_eq!(result, std::task::Poll::Ready(Some(42)));
+    assert!(!woken.0.load(SeqCst));
+    assert_eq!(job.await.stop_reason, Some(StopReason::Requested));
+}
+
+#[tokio::test]
+async fn a_stop_during_the_first_pending_poll_wakes_the_waiter_safely() {
+    let supervisor = Supervisor::new().unwrap();
+    let (job, ctx) = stuck(&supervisor, "pending").await;
+    let (tx, rx) = mpsc::channel();
+    let waker = Arc::new(OnWake(move || {
+        tx.send(()).unwrap();
+        panic!("broken waiter");
+    }));
+    let wait = park(
+        ctx.run_until_cancelled(async {
+            assert_eq!(job.cancel(Duration::ZERO), CancelResult::Accepted);
+            pending::<()>().await
+        }),
+        waker,
+    );
+    rx.try_recv().unwrap();
+    assert_eq!(wait.await, None);
+    assert_eq!(job.await.stop_reason, Some(StopReason::Requested));
+}
+
 fn start_shutdown(s: &Supervisor, grace: Duration) -> std::thread::JoinHandle<()> {
     let s = s.clone();
     std::thread::spawn(move || {
@@ -380,7 +418,7 @@ async fn any_later_request_can_end_the_grace_of_an_idle_owner() {
         assert_eq!(owner.cancel(Duration::MAX), CancelResult::Accepted);
         let mut waiting = Vec::new();
         if request == "replace the reservation" {
-            waiting.push(s.replace_current(owner.key(), next, Duration::MAX));
+            waiting.push(s.replace_current(owner.key(), Duration::MAX, next));
         }
         // The owner falls asleep with nothing to wait for but a new request.
         sleep(TICK).await;
@@ -388,7 +426,7 @@ async fn any_later_request_can_end_the_grace_of_an_idle_owner() {
             let result = owner.cancel(Duration::ZERO);
             assert_eq!(result, CancelResult::AlreadyRequested);
         } else {
-            waiting.push(s.replace_current(owner.key(), next, Duration::ZERO));
+            waiting.push(s.replace_current(owner.key(), Duration::ZERO, next));
         }
         assert!(waiting.iter().all(Result::is_ok));
         timeout(SECOND, owner).await.expect(request);
@@ -442,25 +480,39 @@ async fn a_successor_starts_after_the_old_result_is_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_ends_after_the_last_result_is_out() {
+async fn the_last_result_wakes_all_control_and_shutdown_waiters() {
     let s = Supervisor::new().unwrap();
     let (gate, entered, open) = Gate::new();
     let (job, _) = stuck(&s, "worker").await;
-    let _wait = park(job, gate.clone());
     let (tx, rx) = mpsc::channel();
-    let waker = Waker::from(Arc::new(OnWake(move || tx.send(()).unwrap())));
-    let mut drain = park(s.shutdown(Duration::ZERO), waker.clone());
+    let waker = |name| {
+        let tx = tx.clone();
+        Waker::from(Arc::new(OnWake(move || tx.send(name).unwrap())))
+    };
+    let control = job.control();
+    let first = park(control.wait(), waker("first"));
+    let _wait = park(job, gate.clone());
+    let drain_waker = waker("drain");
+    let mut drain = park(s.shutdown(Duration::ZERO), drain_waker.clone());
     entered.recv_timeout(SOON).unwrap();
+
+    // The key is free, but the result receiver is still inside its wake callback.
+    let second = park(control.wait(), waker("second"));
+    let other = park(s.shutdown(Duration::ZERO), waker("other"));
     assert!(
         drain
             .as_mut()
-            .poll(&mut Context::from_waker(&waker))
+            .poll(&mut Context::from_waker(&drain_waker))
             .is_pending()
     );
-    assert!(rx.try_recv().is_err(), "drain woke before publication");
+    assert!(rx.try_recv().is_err(), "waiter woke before publication");
     open.send(()).unwrap();
-    rx.recv_timeout(SOON).expect("drain was not woken");
-    timeout(SOON, drain).await.unwrap();
+    let mut woken = std::array::from_fn(|_| rx.recv_timeout(SOON).expect("missing wake"));
+    woken.sort_unstable();
+    assert_eq!(woken, ["drain", "first", "other", "second"]);
+    timeout(SOON, async { tokio::join!(first, second, drain, other) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -590,7 +642,7 @@ async fn shorten_during_observer_wake(action: Shorten) {
             None
         }
         Shorten::Replace => Some(s.replace(a.key(), a.id(), Duration::ZERO, next).unwrap()),
-        Shorten::ReplaceCurrent => Some(s.replace_current(a.key(), next, Duration::ZERO).unwrap()),
+        Shorten::ReplaceCurrent => Some(s.replace_current(a.key(), Duration::ZERO, next).unwrap()),
     };
     let signalled = ctx.is_cancelled();
     release.notify_one();

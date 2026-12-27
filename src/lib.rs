@@ -62,7 +62,7 @@ mod key;
 pub use key::Key;
 
 mod error;
-pub use error::{AttemptError, StopReason, TaskError};
+pub use error::{AttemptError, DynSource, StopReason, TaskError};
 
 mod owner;
 
