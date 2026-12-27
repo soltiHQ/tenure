@@ -189,6 +189,22 @@ async fn concurrent_submit_or_replace_accepts_every_call_without_overlap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submit_or_replace_races_owner_exit() {
+    let s = Supervisor::new().unwrap();
+    let task = |_: TaskContext| std::future::ready(Ok::<_, ()>(()));
+    // Revisit keys while workers are releasing them. Splitting admission
+    // across two locks can turn a busy key into a stale replacement target.
+    for _ in 0..256 {
+        for key in 0..16 {
+            let _job = s
+                .submit_or_replace(key.to_string(), Duration::ZERO, task)
+                .unwrap();
+        }
+    }
+    timeout(LIMIT, s.shutdown(Duration::ZERO)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registration_replacement_and_cancel_racing_shutdown_are_drained() {
     for _ in 0..32 {
         let supervisor = Supervisor::new().unwrap();

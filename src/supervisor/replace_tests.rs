@@ -240,12 +240,17 @@ async fn cancel_and_replace_have_one_winner() {
 
     let done = timeout(GRACE, b).await.unwrap();
     assert_eq!(done.attempts, 0);
+    let state = shared.lookup("worker").unwrap();
+    assert_eq!(state.owner.id, a.id());
+    assert_eq!(state.owner.stop_reason, Some(Replaced));
     release.cancel();
     match (cancel, next) {
         (Accepted, Err(StaleTarget)) => {
+            assert!(state.reservation.is_none());
             assert_matches!(done.result, Err(TaskError::Cancelled { reason: Requested }));
         }
         (Finished, Ok(c)) => {
+            assert_eq!(state.reservation.unwrap().id, c.id());
             assert_matches!(done.result, Err(TaskError::Superseded));
             assert_eq!(timeout(GRACE, c).await.unwrap().attempts, 1);
         }

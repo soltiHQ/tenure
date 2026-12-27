@@ -182,15 +182,10 @@ mod tests {
         assert_eq!(after.delay(&attempt, &mut backoff), Some(ms(500)));
         assert_eq!(Decision::Finish.delay(&attempt, &mut backoff), None);
         assert_eq!(seen, [2]);
-    }
 
-    #[test]
-    fn zero_delay_still_requests_a_retry() {
-        let result = Err::<(), _>(AttemptError::from(()));
-        let attempt = Attempt::new(1, 0, Duration::ZERO, &result);
-        let mut backoff = Backoff::constant(Duration::ZERO);
+        let mut immediate = Backoff::constant(Duration::ZERO);
         assert_eq!(
-            Decision::Retry.delay(&attempt, &mut backoff),
+            Decision::Retry.delay(&attempt, &mut immediate),
             Some(Duration::ZERO)
         );
     }

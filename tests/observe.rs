@@ -197,6 +197,58 @@ async fn atomic_replace_and_handoff_are_observed_as_whole_batches() {
     assert_matches!(events.recv().await, Err(RecvError::Closed));
 }
 
+#[tokio::test]
+async fn a_mirror_tracks_atomic_batches_without_downcasting_results() {
+    use std::collections::HashMap;
+    use tenure::SubmissionId;
+    use tenure::observe::{Snapshot, Status};
+
+    fn project(snapshot: Snapshot) -> HashMap<SubmissionId, Status> {
+        snapshot
+            .submissions
+            .into_iter()
+            .map(|state| (state.id, state))
+            .collect()
+    }
+
+    let supervisor = Supervisor::new().unwrap();
+    let a = supervisor.submit("worker", idle).unwrap();
+    let (base, mut stream) = supervisor.subscribe();
+    let mut revision = base.revision;
+    let mut view = project(base);
+    let b = supervisor
+        .replace(a.key(), a.id(), Duration::ZERO, |_: TaskContext| {
+            std::future::pending::<Result<String, u32>>()
+        })
+        .unwrap();
+    let waiting = supervisor.snapshot();
+    assert_eq!(waiting.submissions.len(), 2);
+    supervisor.shutdown(Duration::ZERO).await;
+    assert!(b.is_finished());
+
+    for snapshot in [waiting, supervisor.snapshot()] {
+        while revision < snapshot.revision {
+            let event = stream.recv().await.unwrap();
+            for change in event.changes.iter() {
+                match change {
+                    Change::Updated(status) => {
+                        view.insert(status.id, status.clone());
+                    }
+                    Change::Finished { id, .. } => {
+                        view.remove(id).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            revision = event.revision;
+        }
+        assert_eq!(revision, snapshot.revision);
+        assert_eq!(view, project(snapshot));
+    }
+    assert!(view.is_empty());
+    assert_eq!(stream.resync().revision, revision);
+}
+
 struct Reenter(Supervisor, std::sync::atomic::AtomicBool);
 
 impl Wake for Reenter {
@@ -256,21 +308,6 @@ async fn shutdown_waiters_wake_on_drain_even_with_active_observers() {
     assert_eq!(finished, 2);
 }
 
-#[tokio::test]
-async fn observer_wakes_outside_the_lock_and_recv_is_cancel_safe() {
-    let s = Supervisor::new().unwrap();
-    let (_, mut events) = s.subscribe();
-    let observer = Arc::new(Reenter(s.clone(), false.into()));
-    {
-        let _read = park(events.recv(), observer.clone());
-        let _handle = s.submit("worker", idle).unwrap();
-        assert!(observer.1.load(std::sync::atomic::Ordering::Acquire));
-    }
-    let event = events.recv().await.unwrap();
-    assert_matches!(&event.changes[..], [Change::Updated(job)] if job.key.as_str() == "worker");
-    s.shutdown(Duration::ZERO).await;
-}
-
 struct Broken;
 
 impl Wake for Broken {
@@ -280,7 +317,7 @@ impl Wake for Broken {
 }
 
 #[tokio::test]
-async fn a_panicking_observer_waker_cannot_strand_a_new_owner() {
+async fn observer_wakes_are_isolated_and_recv_is_cancel_safe() {
     let s = Supervisor::new().unwrap();
     let (_, mut events) = s.subscribe();
     let (_, mut peer) = s.subscribe();
@@ -292,10 +329,10 @@ async fn a_panicking_observer_waker_cannot_strand_a_new_owner() {
             .unwrap()
     };
     assert!(observer.1.load(std::sync::atomic::Ordering::Acquire));
-    assert_eq!(
-        events.recv().await.unwrap().revision,
-        peer.recv().await.unwrap().revision
-    );
+    let event = peer.recv().await.unwrap();
+    assert_matches!(&event.changes[..], [Change::Updated(job)]
+        if job.key.as_str() == "job" && job.id == handle.id());
+    assert_eq!(event.revision, events.recv().await.unwrap().revision);
     assert_eq!(handle.await.result.unwrap(), 42);
     timeout(Duration::from_secs(2), s.shutdown(Duration::ZERO))
         .await

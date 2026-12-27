@@ -480,25 +480,39 @@ async fn a_successor_starts_after_the_old_result_is_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_ends_after_the_last_result_is_out() {
+async fn the_last_result_wakes_all_control_and_shutdown_waiters() {
     let s = Supervisor::new().unwrap();
     let (gate, entered, open) = Gate::new();
     let (job, _) = stuck(&s, "worker").await;
-    let _wait = park(job, gate.clone());
     let (tx, rx) = mpsc::channel();
-    let waker = Waker::from(Arc::new(OnWake(move || tx.send(()).unwrap())));
-    let mut drain = park(s.shutdown(Duration::ZERO), waker.clone());
+    let waker = |name| {
+        let tx = tx.clone();
+        Waker::from(Arc::new(OnWake(move || tx.send(name).unwrap())))
+    };
+    let control = job.control();
+    let first = park(control.wait(), waker("first"));
+    let _wait = park(job, gate.clone());
+    let drain_waker = waker("drain");
+    let mut drain = park(s.shutdown(Duration::ZERO), drain_waker.clone());
     entered.recv_timeout(SOON).unwrap();
+
+    // The key is free, but the result receiver is still inside its wake callback.
+    let second = park(control.wait(), waker("second"));
+    let other = park(s.shutdown(Duration::ZERO), waker("other"));
     assert!(
         drain
             .as_mut()
-            .poll(&mut Context::from_waker(&waker))
+            .poll(&mut Context::from_waker(&drain_waker))
             .is_pending()
     );
-    assert!(rx.try_recv().is_err(), "drain woke before publication");
+    assert!(rx.try_recv().is_err(), "waiter woke before publication");
     open.send(()).unwrap();
-    rx.recv_timeout(SOON).expect("drain was not woken");
-    timeout(SOON, drain).await.unwrap();
+    let mut woken = std::array::from_fn(|_| rx.recv_timeout(SOON).expect("missing wake"));
+    woken.sort_unstable();
+    assert_eq!(woken, ["drain", "first", "other", "second"]);
+    timeout(SOON, async { tokio::join!(first, second, drain, other) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

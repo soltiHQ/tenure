@@ -1,7 +1,7 @@
 mod gate;
 mod prepared;
 #[cfg(test)]
-mod replace;
+mod replace_tests;
 mod shared;
 
 pub(crate) use shared::Shared;
@@ -24,6 +24,28 @@ use crate::{CancelResult, Handle, Key, SubmissionId, Task};
 /// Clones share permits only. Keys, events, cancellation and shutdown stay local.
 /// Waiting on a child under the same exhausted limit may deadlock, even if
 /// the child runs on a different supervisor.
+///
+/// # Examples
+///
+/// Both supervisors accept the same key. Only one attempt can run at a time.
+///
+/// ```
+/// use tenure::{ConcurrencyLimit, Config, Supervisor, TaskContext};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let limit = ConcurrencyLimit::new(1)?;
+/// let a = Supervisor::with_concurrency_limit(Config::default(), limit.clone())?;
+/// let b = Supervisor::with_concurrency_limit(Config::default(), limit)?;
+///
+/// let sync = |_: TaskContext| async { Ok::<_, std::io::Error>(()) };
+/// let first = a.submit("sync", sync)?;
+/// let second = b.submit("sync", sync)?;
+/// first.await.result?;
+/// second.await.result?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct ConcurrencyLimit(Arc<Semaphore>);
 
@@ -232,6 +254,27 @@ impl Supervisor {
     /// reservation is superseded and the new task waits for the owner's cleanup.
     /// The grace period applies only to the previous owner.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tenure::{StopReason, Supervisor, TaskContext};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let s = Supervisor::new()?;
+    /// let old = s.submit_or_replace("sync", Duration::ZERO, |_: TaskContext| {
+    ///     std::future::pending::<std::io::Result<()>>()
+    /// })?;
+    /// let latest = s.submit_or_replace("sync", Duration::ZERO, |_: TaskContext| async {
+    ///     Ok::<_, std::io::Error>(42)
+    /// })?;
+    /// assert_eq!(old.await.stop_reason, Some(StopReason::Replaced));
+    /// assert_eq!(latest.await.result?, 42);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`SubmitError::Closed`] after shutdown begins or [`SubmitError::KeyLimit`]
@@ -294,11 +337,39 @@ impl Supervisor {
     }
 
     /// Looks up the owner and any waiting replacement by key or string slice.
+    /// See [`Self::replace_current`] for an example.
     pub fn lookup<Q: Borrow<str> + ?Sized>(&self, key: &Q) -> Option<KeySnapshot> {
         self.shared().lookup(key.borrow())
     }
 
     /// Atomically replaces the current target (reservation first, otherwise owner).
+    ///
+    /// # Examples
+    ///
+    /// [`Self::lookup`] gives a snapshot. To replace only the observed ID,
+    /// use [`Self::replace`] instead.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tenure::{Supervisor, TaskContext};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let s = Supervisor::new()?;
+    /// let old = s.submit("worker", |_: TaskContext| {
+    ///     std::future::pending::<std::io::Result<()>>()
+    /// })?;
+    /// let current = s.lookup("worker").unwrap();
+    /// assert_eq!(current.owner.id, old.id());
+    ///
+    /// let next = s.replace_current(&current.owner.key, Duration::ZERO, |_: TaskContext| async {
+    ///     Ok::<_, std::io::Error>(())
+    /// })?;
+    /// next.await.result?;
+    /// assert!(s.lookup("worker").is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     /// Returns the same admission errors as [`Self::replace`], including
