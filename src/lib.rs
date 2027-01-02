@@ -53,7 +53,7 @@
 
 mod attempt;
 mod wake;
-pub use wake::wait as wait_isolated;
+pub use wake::{IsolatedWait, wait as wait_isolated};
 
 mod context;
 pub use context::TaskContext;
