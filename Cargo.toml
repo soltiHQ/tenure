@@ -5,7 +5,7 @@ description = "Keyed async task supervision for Tokio with typed results, retrie
 repository = "https://github.com/soltiHQ/tenure"
 license    = "Apache-2.0"
 
-version      = "0.0.5"
+version      = "0.0.6"
 edition      = "2024"
 rust-version = "1.100.1"
 
@@ -26,9 +26,10 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-fastrand   = "2.5.0"
-thiserror  = "2.0.21"
-tokio      = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+fastrand         = "2.5.0"
+pin-project-lite = "0.2"
+thiserror        = "2.0.21"
+tokio            = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 anyhow = "1.0.105"
